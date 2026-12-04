@@ -152,9 +152,7 @@ impl Config {
             .parse::<u64>()
             .ok()
             .filter(|value| (1..=3_600).contains(value))
-            .ok_or(ConfigError::InvalidRateLimitWindow(
-                rate_limit_window_value,
-            ))?;
+            .ok_or(ConfigError::InvalidRateLimitWindow(rate_limit_window_value))?;
 
         Ok(Self {
             socket_addr: SocketAddr::new(host, port),
