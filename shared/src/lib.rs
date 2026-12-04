@@ -104,7 +104,7 @@ pub fn normalize_room(raw: &str) -> Result<String, &'static str> {
     {
         return Err("Room name may only contain letters, numbers, '-' and '_'.");
     }
-    Ok(trimmed.to_string())
+    Ok(trimmed)
 }
 
 /// Trims and validates an outgoing chat message body.
