@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use axum::{
     extract::{
-        State,
         ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
     },
     response::IntoResponse,
 };
 use chat_shared::{
-    ClientMessage, ServerMessage, normalize_room, normalize_username, validate_message_content,
+    normalize_room, normalize_username, validate_message_content, ClientMessage, ServerMessage,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{broadcast, mpsc};
@@ -219,4 +219,3 @@ fn spawn_room_forwarder(
         }
     })
 }
-

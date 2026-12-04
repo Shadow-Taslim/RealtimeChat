@@ -104,7 +104,7 @@ pub fn normalize_room(raw: &str) -> Result<String, &'static str> {
     {
         return Err("Room name may only contain letters, numbers, '-' and '_'.");
     }
-    Ok(trimmed)
+    Ok(trimmed.to_string())
 }
 
 /// Trims and validates an outgoing chat message body.
@@ -140,7 +140,10 @@ mod tests {
 
     #[test]
     fn message_validation_rejects_empty_and_oversized() {
-        assert_eq!(validate_message_content("  hello world "), Ok("hello world".to_string()));
+        assert_eq!(
+            validate_message_content("  hello world "),
+            Ok("hello world".to_string())
+        );
         assert!(validate_message_content("   \t  ").is_err());
         assert!(validate_message_content(&"a".repeat(MAX_MESSAGE_LEN + 1)).is_err());
     }
@@ -152,7 +155,8 @@ mod tests {
             room: "rust".to_string(),
         };
         let json = serde_json::to_string(&client_msg).expect("serialize client message");
-        let parsed: ClientMessage = serde_json::from_str(&json).expect("deserialize client message");
+        let parsed: ClientMessage =
+            serde_json::from_str(&json).expect("deserialize client message");
         assert_eq!(parsed, client_msg);
 
         let server_msg = ServerMessage::Message {
@@ -166,8 +170,8 @@ mod tests {
             },
         };
         let json = serde_json::to_string(&server_msg).expect("serialize server message");
-        let parsed: ServerMessage = serde_json::from_str(&json).expect("deserialize server message");
+        let parsed: ServerMessage =
+            serde_json::from_str(&json).expect("deserialize server message");
         assert_eq!(parsed, server_msg);
     }
 }
-

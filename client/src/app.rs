@@ -1,11 +1,13 @@
 use std::collections::BTreeSet;
 
-use chat_shared::{ChatMessage, ClientMessage, RoomSummary, ServerMessage, validate_message_content};
-use futures::{
-    SinkExt, StreamExt,
-    channel::mpsc::{UnboundedSender, unbounded},
+use chat_shared::{
+    validate_message_content, ChatMessage, ClientMessage, RoomSummary, ServerMessage,
 };
-use gloo_net::websocket::{Message as WsMessage, futures::WebSocket};
+use futures::{
+    channel::mpsc::{unbounded, UnboundedSender},
+    SinkExt, StreamExt,
+};
+use gloo_net::websocket::{futures::WebSocket, Message as WsMessage};
 use gloo_timers::future::TimeoutFuture;
 use leptos::{prelude::*, task::spawn_local};
 use web_sys::HtmlElement;
@@ -116,8 +118,7 @@ pub fn ChatApp() -> impl IntoView {
                                 }
                                 Ok(WsMessage::Bytes(_)) => {}
                                 Err(err) => {
-                                    set_error_msg
-                                        .set(Some(format!("WebSocket error: {err}")));
+                                    set_error_msg.set(Some(format!("WebSocket error: {err}")));
                                     break;
                                 }
                             }
