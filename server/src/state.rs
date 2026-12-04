@@ -3,11 +3,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use chat_shared::{
-    ChatMessage, DEFAULT_ROOMS, MessageKind, RoomSummary, ServerMessage,
-};
-use tokio::sync::{RwLock, broadcast};
+use chat_shared::{ChatMessage, MessageKind, RoomSummary, ServerMessage, DEFAULT_ROOMS};
+use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
+
+use crate::database::Database;
 
 /// Maximum number of recent messages retained per room in memory.
 pub const MAX_ROOM_HISTORY: usize = 100;
@@ -56,26 +56,26 @@ impl RoomData {
     }
 }
 
-/// Shared application state managing all chat rooms, active connections, and histories.
+/// Shared application state managing database access, chat rooms, connections, and histories.
 pub struct AppState {
+    database: Database,
     rooms: RwLock<HashMap<String, RoomData>>,
 }
 
-impl Default for AppState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl AppState {
-    pub fn new() -> Self {
+    pub fn new(database: Database) -> Self {
         let mut initial_rooms = HashMap::new();
         for &room_name in DEFAULT_ROOMS {
             initial_rooms.insert(room_name.to_string(), RoomData::new());
         }
         Self {
+            database,
             rooms: RwLock::new(initial_rooms),
         }
+    }
+
+    pub fn database(&self) -> &Database {
+        &self.database
     }
 
     /// Joins a connection into `room_name`, creating the room on demand if it does not exist.
@@ -222,4 +222,3 @@ fn now_millis() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
-

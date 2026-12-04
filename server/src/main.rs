@@ -1,41 +1,61 @@
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
-use chat_server::{build_router, state::AppState};
-use tracing::info;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use chat_server::{
+    build_router, config::Config, database::Database, error::AppError, state::AppState,
+};
+use tracing::{error, info};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "chat_server=info,tower_http=info".into()),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .init();
+    if let Err(error) = load_environment() {
+        eprintln!("RustChat configuration error: {error}");
+        std::process::exit(1);
+    }
+    init_tracing();
 
-    let host = std::env::var("CHAT_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-    let port: u16 = std::env::var("CHAT_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(3000);
-
-    let static_dir = std::env::var("STATIC_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("client/dist"));
-
-    let state = Arc::new(AppState::new());
-    let app = build_router(state, Some(static_dir));
-
-    let addr: SocketAddr = format!("{host}:{port}")
-        .parse()
-        .expect("CHAT_HOST and CHAT_PORT must form a valid socket address");
-
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("failed to bind TCP listener");
-
-    info!("chat-server listening on http://{addr}");
-    axum::serve(listener, app).await.expect("server failed");
+    if let Err(error) = run().await {
+        error!(error = %error, "RustChat server stopped");
+        eprintln!("RustChat startup/runtime error: {error}");
+        std::process::exit(1);
+    }
 }
 
+fn load_environment() -> Result<(), AppError> {
+    match dotenvy::dotenv() {
+        Ok(_) => Ok(()),
+        Err(dotenvy::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(AppError::Environment(error)),
+    }
+}
+
+async fn run() -> Result<(), AppError> {
+    let config = Config::from_env()?;
+    let database = Database::connect(&config).await?;
+    database.migrate().await?;
+    info!("database connected and migrations applied");
+
+    let state = Arc::new(AppState::new(database));
+    let app = build_router(state.clone(), Some(config.static_dir));
+    let address = config.socket_addr;
+
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|source| AppError::Bind { address, source })?;
+
+    info!(%address, "RustChat server listening");
+    let result = axum::serve(listener, app).await.map_err(AppError::Server);
+
+    state.database().close().await;
+    result
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("chat_server=info,tower_http=info"));
+
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+}

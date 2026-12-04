@@ -1,10 +1,16 @@
+pub mod config;
+pub mod database;
+pub mod error;
+pub mod handlers;
+pub mod models;
+pub mod routes;
+pub mod services;
 pub mod state;
 pub mod ws;
 
 use std::{path::PathBuf, sync::Arc};
 
-use axum::{Json, Router, routing::get};
-use serde::Serialize;
+use axum::{routing::get, Router};
 use state::AppState;
 use tower_http::{
     cors::CorsLayer,
@@ -12,19 +18,10 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-#[derive(Serialize)]
-struct HealthResponse {
-    status: &'static str,
-}
-
-async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse { status: "ok" })
-}
-
 /// Builds the Axum router with `/health`, `/ws`, and optional static SPA asset serving.
 pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
     let mut router = Router::new()
-        .route("/health", get(health))
+        .merge(routes::router())
         .route("/ws", get(ws::ws_handler))
         .with_state(state);
 
@@ -40,4 +37,3 @@ pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
 }
-

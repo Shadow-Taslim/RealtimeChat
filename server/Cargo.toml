@@ -7,9 +7,12 @@ license.workspace = true
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 chat-shared.workspace = true
+dotenvy = "0.15"
 futures-util = "0.3"
 serde.workspace = true
 serde_json.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "macros", "migrate"] }
+thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
 tracing = "0.1"
@@ -17,5 +20,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+http-body-util = "0.1"
 tokio-tungstenite = "0.26"
-
+tower = { version = "0.5", features = ["util"] }

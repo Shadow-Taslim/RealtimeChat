@@ -1,14 +1,13 @@
-use std::sync::Arc;
+mod common;
 
-use chat_server::{build_router, state::AppState};
+use chat_server::build_router;
 use chat_shared::{ClientMessage, MessageKind, ServerMessage};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 
 async fn spawn_test_server() -> String {
-    let state = Arc::new(AppState::new());
-    let app = build_router(state, None);
+    let app = build_router(common::app_state(), None);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");
@@ -165,7 +164,9 @@ async fn real_time_broadcast_and_room_isolation() {
             assert_eq!(room, "rust");
             assert_eq!(users, vec!["Alice".to_string(), "Carol".to_string()]);
             assert!(
-                history.iter().any(|m| m.content.contains("Carol joined #rust")),
+                history
+                    .iter()
+                    .any(|m| m.content.contains("Carol joined #rust")),
                 "expected Carol's join event in #rust history"
             );
             alice_switched = true;
@@ -199,12 +200,14 @@ async fn empty_message_returns_validation_error() {
     )
     .await;
 
-    let err_msg = recv_server(&mut rx).await;
-    match err_msg {
-        ServerMessage::Error { message } => {
-            assert!(message.contains("empty"));
+    let mut validation_error = None;
+    for _ in 0..5 {
+        if let ServerMessage::Error { message } = recv_server(&mut rx).await {
+            validation_error = Some(message);
+            break;
         }
-        other => panic!("expected Error, got {other:?}"),
     }
-}
 
+    let message = validation_error.expect("validation error after unrelated room broadcasts");
+    assert!(message.contains("empty"));
+}
