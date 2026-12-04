@@ -1,0 +1,11 @@
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080
+
+[[proxy]]
+backend = "ws://127.0.0.1:3000/ws"
+ws = true
+
+[[proxy]]
+backend = "http://127.0.0.1:3000/health"
+

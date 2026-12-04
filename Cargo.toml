@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "shared",
+    "server",
+    "client",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+authors = ["OIp Contributors"]
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chat-shared = { path = "shared" }
+
