@@ -35,7 +35,7 @@ async fn run() -> Result<(), AppError> {
     database.migrate().await?;
     info!("database connected and migrations applied");
 
-    let state = Arc::new(AppState::new(database));
+    let state = Arc::new(AppState::new(database, config.auth.clone())?);
     let app = build_router(state.clone(), Some(config.static_dir));
     let address = config.socket_addr;
 
@@ -44,7 +44,12 @@ async fn run() -> Result<(), AppError> {
         .map_err(|source| AppError::Bind { address, source })?;
 
     info!(%address, "RustChat server listening");
-    let result = axum::serve(listener, app).await.map_err(AppError::Server);
+    let result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .map_err(AppError::Server);
 
     state.database().close().await;
     result

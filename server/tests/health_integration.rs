@@ -22,6 +22,7 @@ fn config(database_url: String) -> Config {
         database_max_connections: 2,
         database_acquire_timeout: Duration::from_secs(2),
         static_dir: PathBuf::from("client/dist"),
+        auth: common::auth_config(),
     }
 }
 
@@ -37,7 +38,10 @@ async fn database_connects_migrates_and_health_returns_ok() {
         .expect("connect to test PostgreSQL");
     database.migrate().await.expect("run test migrations");
 
-    let app = build_router(Arc::new(AppState::new(database.clone())), None);
+    let app = build_router(
+        Arc::new(AppState::new(database.clone(), common::auth_config()).expect("test state")),
+        None,
+    );
     let response = app
         .oneshot(
             Request::builder()
@@ -69,7 +73,10 @@ async fn unavailable_database_returns_safe_503_response() {
         .connect_lazy("postgres://127.0.0.1:1/rustchat")
         .expect("valid unavailable database URL");
     let database = Database::from_pool(pool);
-    let app = build_router(Arc::new(AppState::new(database)), None);
+    let app = build_router(
+        Arc::new(AppState::new(database, common::auth_config()).expect("test state")),
+        None,
+    );
 
     let response = app
         .oneshot(

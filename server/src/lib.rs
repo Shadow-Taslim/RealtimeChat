@@ -1,8 +1,10 @@
+pub mod auth;
 pub mod config;
 pub mod database;
 pub mod error;
 pub mod handlers;
 pub mod models;
+pub mod repositories;
 pub mod routes;
 pub mod services;
 pub mod state;
@@ -21,7 +23,7 @@ use tower_http::{
 /// Builds the Axum router with `/health`, `/ws`, and optional static SPA asset serving.
 pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
     let mut router = Router::new()
-        .merge(routes::router())
+        .merge(routes::router(state.clone()))
         .route("/ws", get(ws::ws_handler))
         .with_state(state);
 

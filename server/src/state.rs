@@ -7,7 +7,12 @@ use chat_shared::{ChatMessage, MessageKind, RoomSummary, ServerMessage, DEFAULT_
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
-use crate::database::Database;
+use crate::{
+    auth::{password, rate_limit::AuthRateLimiter},
+    config::AuthConfig,
+    database::Database,
+    error::AppError,
+};
 
 /// Maximum number of recent messages retained per room in memory.
 pub const MAX_ROOM_HISTORY: usize = 100;
@@ -56,26 +61,55 @@ impl RoomData {
     }
 }
 
-/// Shared application state managing database access, chat rooms, connections, and histories.
+struct AuthState {
+    config: AuthConfig,
+    dummy_password_hash: String,
+    rate_limiter: AuthRateLimiter,
+}
+
+/// Shared application state managing database access, authentication, and chat rooms.
 pub struct AppState {
     database: Database,
+    auth: AuthState,
     rooms: RwLock<HashMap<String, RoomData>>,
 }
 
 impl AppState {
-    pub fn new(database: Database) -> Self {
+    pub fn new(database: Database, auth_config: AuthConfig) -> Result<Self, AppError> {
         let mut initial_rooms = HashMap::new();
         for &room_name in DEFAULT_ROOMS {
             initial_rooms.insert(room_name.to_string(), RoomData::new());
         }
-        Self {
+        let rate_limiter = AuthRateLimiter::new(
+            auth_config.rate_limit_max_requests(),
+            auth_config.rate_limit_window(),
+        );
+        let auth = AuthState {
+            config: auth_config,
+            dummy_password_hash: password::dummy_hash()?,
+            rate_limiter,
+        };
+        Ok(Self {
             database,
+            auth,
             rooms: RwLock::new(initial_rooms),
-        }
+        })
     }
 
     pub fn database(&self) -> &Database {
         &self.database
+    }
+
+    pub(crate) fn auth_config(&self) -> &AuthConfig {
+        &self.auth.config
+    }
+
+    pub(crate) fn dummy_password_hash(&self) -> &str {
+        &self.auth.dummy_password_hash
+    }
+
+    pub(crate) fn auth_rate_limiter(&self) -> &AuthRateLimiter {
+        &self.auth.rate_limiter
     }
 
     /// Joins a connection into `room_name`, creating the room on demand if it does not exist.
