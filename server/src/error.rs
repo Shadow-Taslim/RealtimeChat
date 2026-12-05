@@ -41,6 +41,18 @@ pub enum AppError {
     Unauthorized,
     #[error("account already exists")]
     AccountExists,
+    #[error("user not found")]
+    UserNotFound,
+    #[error("conversation not found")]
+    ConversationNotFound,
+    #[error("operation is not authorized")]
+    Forbidden,
+    #[error("invalid conversation operation")]
+    InvalidConversationOperation,
+    #[error("invalid conversation membership")]
+    InvalidMembership,
+    #[error("conversation membership already exists")]
+    MembershipConflict,
     #[error("authentication rate limit exceeded")]
     RateLimited { retry_after: u64 },
     #[error("password processing failed")]
@@ -106,6 +118,32 @@ impl IntoResponse for AppError {
                 StatusCode::CONFLICT,
                 "account_exists",
                 "An account with this email or username already exists",
+            ),
+            Self::UserNotFound => (StatusCode::NOT_FOUND, "user_not_found", "User not found"),
+            Self::ConversationNotFound => (
+                StatusCode::NOT_FOUND,
+                "conversation_not_found",
+                "Conversation not found",
+            ),
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "You are not allowed to perform this operation",
+            ),
+            Self::InvalidConversationOperation => (
+                StatusCode::BAD_REQUEST,
+                "invalid_conversation_operation",
+                "The requested conversation operation is not supported",
+            ),
+            Self::InvalidMembership => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_membership",
+                "One or more membership changes are invalid",
+            ),
+            Self::MembershipConflict => (
+                StatusCode::CONFLICT,
+                "membership_conflict",
+                "One or more users are already conversation members",
             ),
             Self::RateLimited {
                 retry_after: seconds,

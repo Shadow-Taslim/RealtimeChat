@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::{
     middleware,
-    routing::{get, post},
+    routing::{delete, get, patch, post},
     Router,
 };
 
@@ -16,16 +16,40 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             state.clone(),
             auth::middleware::rate_limit,
         ));
-    let protected_auth = Router::new()
-        .route("/me", get(handlers::me))
-        .route("/logout", post(handlers::logout))
+    let protected = Router::new()
+        .route("/api/auth/me", get(handlers::me))
+        .route("/api/auth/logout", post(handlers::logout))
+        .route("/api/users/me", patch(handlers::update_profile))
+        .route("/api/users/search", get(handlers::search_users))
+        .route("/api/users/{user_id}", get(handlers::user_profile))
+        .route("/api/conversations", get(handlers::list_conversations))
+        .route(
+            "/api/conversations/direct",
+            post(handlers::create_direct_conversation),
+        )
+        .route(
+            "/api/conversations/group",
+            post(handlers::create_group_conversation),
+        )
+        .route(
+            "/api/conversations/{conversation_id}",
+            get(handlers::conversation_details),
+        )
+        .route(
+            "/api/conversations/{conversation_id}/members",
+            post(handlers::add_conversation_members),
+        )
+        .route(
+            "/api/conversations/{conversation_id}/members/{user_id}",
+            delete(handlers::remove_conversation_member),
+        )
         .layer(middleware::from_fn_with_state(
             state,
             auth::middleware::require_auth,
         ));
 
-    Router::new().route("/health", get(handlers::health)).nest(
-        "/api/auth",
-        Router::new().merge(public_auth).merge(protected_auth),
-    )
+    Router::new()
+        .route("/health", get(handlers::health))
+        .nest("/api/auth", public_auth)
+        .merge(protected)
 }
