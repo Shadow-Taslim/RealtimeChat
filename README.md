@@ -17,6 +17,11 @@ A full-stack, real-time multi-room chat application built in Rust. The **PulseCh
 - Short-lived JWT access tokens backed by revocable PostgreSQL sessions.
 - Protected `me` and immediately effective `logout` endpoints.
 - Sanitized validation errors, generic credential failures, and per-client authentication rate limiting.
+- Public user profiles, self-service username/email updates, and paginated user search.
+- Idempotent direct conversations with race-safe duplicate prevention.
+- Transactional group creation and owner-controlled membership management.
+- Paginated, membership-scoped conversation lists and public-only member details.
+- Conversation foreign keys, role constraints, uniqueness rules, and lookup indexes.
 
 Chat messages remain in memory in this project stage; PostgreSQL chat persistence is not implemented. The authentication API is available, but the browser client does not use it yet.
 
@@ -33,19 +38,19 @@ Chat messages remain in memory in this project stage; PostgreSQL chat persistenc
 │   ├── migrations/              # Versioned SQLx migrations
 │   ├── src/
 │   │   ├── auth/                # Argon2, JWT, session middleware, rate limiting
-│   │   ├── repositories/        # SQLx user and session persistence
+│   │   ├── repositories/        # SQLx user, session, and conversation persistence
 │   │   ├── config.rs            # Typed environment configuration
 │   │   ├── database.rs          # PostgreSQL pool, pings, migrations, shutdown
 │   │   ├── error.rs             # Startup and sanitized HTTP error handling
-│   │   ├── handlers.rs          # Health and authentication request handlers
+│   │   ├── handlers.rs          # Health, auth, user, and conversation handlers
 │   │   ├── models.rs            # Validated requests and safe response models
 │   │   ├── routes.rs            # Public and protected route composition
-│   │   ├── services.rs          # Health and authentication service logic
+│   │   ├── services.rs          # Authentication, profile, and conversation logic
 │   │   ├── state.rs             # Shared auth configuration and in-memory rooms
 │   │   ├── ws.rs                # Existing WebSocket behavior
 │   │   ├── lib.rs               # Router assembly and middleware
 │   │   └── main.rs              # Async startup and resource lifecycle
-│   └── tests/                   # Authentication, health, and WebSocket integration tests
+│   └── tests/                   # Auth, conversation, health, and WebSocket tests
 └── client/                      # Leptos CSR browser client
     ├── Trunk.toml               # Development server and backend proxies
     ├── index.html
@@ -104,6 +109,15 @@ The server listens on `http://127.0.0.1:3000` by default and exposes:
 - `POST /api/auth/login` — creates a session and returns an access token.
 - `GET /api/auth/me` — returns the authenticated user.
 - `POST /api/auth/logout` — revokes the current session.
+- `GET /api/users/{id}` — returns a user's public profile.
+- `PATCH /api/users/me` — updates the authenticated user's username and/or email.
+- `GET /api/users/search` — searches public usernames with pagination.
+- `POST /api/conversations/direct` — creates or retrieves a direct conversation.
+- `POST /api/conversations/group` — creates a group conversation.
+- `GET /api/conversations` — lists only the authenticated user's conversations.
+- `GET /api/conversations/{id}` — returns conversation details and public members.
+- `POST /api/conversations/{id}/members` — adds group members as the owner.
+- `DELETE /api/conversations/{id}/members/{user_id}` — removes a group member as the owner.
 
 ```bash
 curl http://127.0.0.1:3000/health
@@ -166,6 +180,37 @@ Each login creates a PostgreSQL `auth_sessions` row. The HS256 JWT contains `sub
 
 Registration and login share a per-IP fixed-window limiter. The default is 10 requests per 60 seconds. The limiter uses the immediate socket peer address and does not trust spoofable forwarding headers. If deploying behind a reverse proxy, add a trusted proxy-address integration so clients do not share one backend-visible limit; do not enable arbitrary `X-Forwarded-For` trust.
 
+## Users and Conversations API
+
+Every user and conversation endpoint requires the same `Authorization: Bearer <jwt>` authentication as `GET /api/auth/me`. Public profile, search, and conversation-member responses contain only `id`, `username`, and `created_at` for each user; email addresses and password data are never exposed to other users. `PATCH /api/users/me` accepts at least one of `username` or `email`, applies the same normalization and validation as registration, and returns the caller's own full safe user response.
+
+User search requires a 1–32 character `q` substring matched against usernames. Conversation lists and user search accept `page` (default `1`) and `per_page` (default `20`, maximum `100`). Their response shape is:
+
+```json
+{
+  "items": [],
+  "page": 1,
+  "per_page": 20,
+  "total": 0,
+  "total_pages": 0
+}
+```
+
+Create a direct conversation with `{ "user_id": "<uuid>" }`. The first request returns `201`; an existing conversation in either user direction returns `200` and the same conversation. A canonical ordered UUID pair and partial unique index prevent duplicates even under concurrent requests. Direct membership is immutable in this project stage.
+
+Create a group with:
+
+```json
+{
+  "name": "Rust study group",
+  "member_ids": ["<uuid>"]
+}
+```
+
+The creator automatically becomes the `owner`; supplied users become `member`s. `member_ids` may be empty, may contain at most 50 distinct users, must not contain the creator, and must reference existing accounts. Only the owner can add or remove members. Add one or more members with `{ "member_ids": ["<uuid>"] }`. Duplicate or unknown users are rejected, and multi-user changes are transactional so a failed batch adds nobody. The owner cannot be removed through the member-removal endpoint. Direct conversations cannot be modified through group membership endpoints.
+
+Conversation details include `id`, `kind`, `name`, `created_at`, and `members` (each with a public `user`, `role`, and `joined_at`). Missing conversations and conversations the caller does not belong to both return `404 conversation_not_found`; authenticated non-owners receive `403 forbidden` for group management. Conversation lists include only memberships belonging to the caller.
+
 ## Environment Variables
 
 | Variable | Default | Description |
@@ -220,7 +265,7 @@ cargo test --workspace
 cargo build --workspace
 ```
 
-Configuration and WebSocket tests do not need a running database. Health and authentication integration tests run when `DATABASE_URL` or `TEST_DATABASE_URL` is set; otherwise they print a skip message. Use a disposable test database when setting `TEST_DATABASE_URL`. Authentication coverage includes registration, login, invalid credentials, duplicate identities, expired and invalid tokens, protected routes, logout revocation, password storage, validation, and rate limiting.
+Configuration and WebSocket tests do not need a running database. Health, authentication, and conversation integration tests run when `DATABASE_URL` or `TEST_DATABASE_URL` is set; otherwise they print a skip message. Use a disposable test database when setting `TEST_DATABASE_URL`. Authentication coverage includes registration, login, invalid credentials, duplicate identities, expired and invalid tokens, protected routes, logout revocation, password storage, validation, and rate limiting. Week 3 coverage includes public-field privacy, profile updates, search and conversation pagination, concurrent direct-chat deduplication, member-only visibility, owner/member authorization, unknown and duplicate users, transactional batch behavior, member removal, and schema indexes/foreign keys.
 
 ## WebSocket Protocol (`chat-shared`)
 
