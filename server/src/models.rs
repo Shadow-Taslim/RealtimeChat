@@ -140,6 +140,240 @@ fn strong_password(password: &str) -> Result<(), ValidationError> {
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PublicUserResponse {
+    pub id: Uuid,
+    pub username: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, FromRow)]
+pub(crate) struct PublicUserRecord {
+    pub id: Uuid,
+    pub username: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<PublicUserRecord> for PublicUserResponse {
+    fn from(user: PublicUserRecord) -> Self {
+        Self {
+            id: user.id,
+            username: user.username,
+            created_at: user.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[validate(schema(function = "profile_update_present"))]
+pub struct UpdateProfileRequest {
+    #[validate(length(min = 3, max = 32), custom(function = "valid_username"))]
+    pub username: Option<String>,
+    #[validate(email, length(max = 254))]
+    pub email: Option<String>,
+}
+
+impl UpdateProfileRequest {
+    pub fn normalized(mut self) -> Self {
+        self.username = self.username.map(|username| username.trim().to_lowercase());
+        self.email = self.email.map(|email| email.trim().to_lowercase());
+        self
+    }
+}
+
+fn profile_update_present(request: &UpdateProfileRequest) -> Result<(), ValidationError> {
+    if request.username.is_some() || request.email.is_some() {
+        Ok(())
+    } else {
+        Err(ValidationError::new("profile_update_required"))
+    }
+}
+
+fn default_page() -> u64 {
+    1
+}
+
+fn default_per_page() -> u64 {
+    20
+}
+
+#[derive(Debug, Deserialize, Validate)]
+pub struct PaginationQuery {
+    #[serde(default = "default_page")]
+    #[validate(range(min = 1, max = 1_000_000))]
+    pub page: u64,
+    #[serde(default = "default_per_page")]
+    #[validate(range(min = 1, max = 100))]
+    pub per_page: u64,
+}
+
+impl PaginationQuery {
+    pub fn limit(&self) -> i64 {
+        self.per_page as i64
+    }
+
+    pub fn offset(&self) -> i64 {
+        ((self.page - 1) * self.per_page) as i64
+    }
+}
+
+#[derive(Debug, Deserialize, Validate)]
+pub struct SearchUsersQuery {
+    #[validate(length(min = 1, max = 32))]
+    pub q: String,
+    #[serde(default = "default_page")]
+    #[validate(range(min = 1, max = 1_000_000))]
+    pub page: u64,
+    #[serde(default = "default_per_page")]
+    #[validate(range(min = 1, max = 100))]
+    pub per_page: u64,
+}
+
+impl SearchUsersQuery {
+    pub fn normalized(mut self) -> Self {
+        self.q = self.q.trim().to_lowercase();
+        self
+    }
+
+    pub fn pagination(&self) -> PaginationQuery {
+        PaginationQuery {
+            page: self.page,
+            per_page: self.per_page,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PaginatedResponse<T> {
+    pub items: Vec<T>,
+    pub page: u64,
+    pub per_page: u64,
+    pub total: u64,
+    pub total_pages: u64,
+}
+
+impl<T> PaginatedResponse<T> {
+    pub fn new(items: Vec<T>, pagination: &PaginationQuery, total: u64) -> Self {
+        let total_pages = if total == 0 {
+            0
+        } else {
+            total.div_ceil(pagination.per_page)
+        };
+        Self {
+            items,
+            page: pagination.page,
+            per_page: pagination.per_page,
+            total,
+            total_pages,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateDirectConversationRequest {
+    pub user_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, Validate)]
+pub struct CreateGroupConversationRequest {
+    #[validate(length(min = 1, max = 100))]
+    pub name: String,
+    #[serde(default)]
+    #[validate(length(max = 50), custom(function = "unique_user_ids"))]
+    pub member_ids: Vec<Uuid>,
+}
+
+impl CreateGroupConversationRequest {
+    pub fn normalized(mut self) -> Self {
+        self.name = self.name.trim().to_owned();
+        self
+    }
+}
+
+#[derive(Debug, Deserialize, Validate)]
+pub struct AddConversationMembersRequest {
+    #[validate(length(min = 1, max = 50), custom(function = "unique_user_ids"))]
+    pub member_ids: Vec<Uuid>,
+}
+
+fn unique_user_ids(user_ids: &[Uuid]) -> Result<(), ValidationError> {
+    let unique = user_ids.iter().collect::<std::collections::HashSet<_>>();
+    if unique.len() == user_ids.len() {
+        Ok(())
+    } else {
+        Err(ValidationError::new("duplicate_user_ids"))
+    }
+}
+
+#[derive(Clone, FromRow)]
+pub(crate) struct ConversationRecord {
+    pub id: Uuid,
+    pub kind: String,
+    pub name: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, FromRow)]
+pub(crate) struct ConversationMemberRecord {
+    pub conversation_id: Uuid,
+    pub user_id: Uuid,
+    pub username: String,
+    pub user_created_at: DateTime<Utc>,
+    pub role: String,
+    pub joined_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ConversationMemberResponse {
+    pub user: PublicUserResponse,
+    pub role: String,
+    pub joined_at: DateTime<Utc>,
+}
+
+impl From<ConversationMemberRecord> for ConversationMemberResponse {
+    fn from(member: ConversationMemberRecord) -> Self {
+        Self {
+            user: PublicUserResponse {
+                id: member.user_id,
+                username: member.username,
+                created_at: member.user_created_at,
+            },
+            role: member.role,
+            joined_at: member.joined_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ConversationResponse {
+    pub id: Uuid,
+    pub kind: String,
+    pub name: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub members: Vec<ConversationMemberResponse>,
+}
+
+impl ConversationRecord {
+    pub(crate) fn into_response(
+        self,
+        members: Vec<ConversationMemberRecord>,
+    ) -> ConversationResponse {
+        ConversationResponse {
+            id: self.id,
+            kind: self.kind,
+            name: self.name,
+            created_at: self.created_at,
+            members: members.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct DirectConversationResult {
+    pub conversation: ConversationResponse,
+    pub created: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
