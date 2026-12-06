@@ -1,4 +1,8 @@
+use std::collections::{BTreeMap, HashSet, VecDeque};
+
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// Default chat rooms available when the server starts.
 pub const DEFAULT_ROOMS: &[&str] = &["general", "rust", "leptos", "random"];
@@ -74,6 +78,127 @@ pub enum ServerMessage {
     Pong,
 }
 
+/// A durable conversation message. `client_id` is stable across reconnect retries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationMessage {
+    pub id: Uuid,
+    pub conversation_id: Uuid,
+    pub sender_id: Uuid,
+    pub sender_username: String,
+    pub client_id: Uuid,
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Authenticated conversation events accepted by the Week 4 WebSocket endpoint.
+///
+/// Clients must generate one UUID per logical send and retain it until `message.ack`.
+/// Retrying the same event after reconnect is safe; the server acknowledges the existing
+/// row instead of inserting or broadcasting a duplicate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ClientEvent {
+    #[serde(rename = "message.send")]
+    MessageSend {
+        conversation_id: Uuid,
+        client_id: Uuid,
+        content: String,
+    },
+    #[serde(rename = "ping")]
+    Ping { nonce: Option<String> },
+}
+
+/// Events emitted by the authenticated conversation WebSocket endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ServerEvent {
+    #[serde(rename = "ready")]
+    Ready {
+        user_id: Uuid,
+        heartbeat_interval_secs: u64,
+    },
+    #[serde(rename = "message.ack")]
+    MessageAck {
+        client_id: Uuid,
+        message: ConversationMessage,
+    },
+    #[serde(rename = "message.new")]
+    MessageNew { message: ConversationMessage },
+    #[serde(rename = "error")]
+    Error {
+        code: String,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_id: Option<Uuid>,
+        retryable: bool,
+    },
+    #[serde(rename = "pong")]
+    Pong { nonce: Option<String> },
+}
+
+impl ServerEvent {
+    pub fn error(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        client_id: Option<Uuid>,
+        retryable: bool,
+    ) -> Self {
+        Self::Error {
+            code: code.into(),
+            message: message.into(),
+            client_id,
+            retryable,
+        }
+    }
+}
+
+const MAX_REMEMBERED_MESSAGE_IDS: usize = 1024;
+
+/// Client-side state for safe reconnect retries and `message.new` deduplication.
+///
+/// Call `track_send` before the first send, replay `pending_events` after reconnecting,
+/// remove entries with `acknowledge`, and display a `message.new` only when
+/// `should_deliver` returns true.
+#[derive(Debug, Default)]
+pub struct ReconnectState {
+    pending: BTreeMap<Uuid, ClientEvent>,
+    remembered_ids: HashSet<Uuid>,
+    remembered_order: VecDeque<Uuid>,
+}
+
+impl ReconnectState {
+    /// Retains message sends until acknowledged; heartbeats are not queued.
+    pub fn track_send(&mut self, event: ClientEvent) {
+        if let ClientEvent::MessageSend { client_id, .. } = &event {
+            self.pending.insert(*client_id, event);
+        }
+    }
+
+    /// Stable events to resend after reconnect, ordered by their client IDs.
+    pub fn pending_events(&self) -> Vec<ClientEvent> {
+        self.pending.values().cloned().collect()
+    }
+
+    pub fn acknowledge(&mut self, client_id: Uuid) -> bool {
+        self.pending.remove(&client_id).is_some()
+    }
+
+    /// Returns true once per remembered message ID, suppressing reconnect duplicates.
+    pub fn should_deliver(&mut self, message_id: Uuid) -> bool {
+        if self.remembered_ids.contains(&message_id) {
+            return false;
+        }
+        if self.remembered_order.len() == MAX_REMEMBERED_MESSAGE_IDS {
+            if let Some(oldest) = self.remembered_order.pop_front() {
+                self.remembered_ids.remove(&oldest);
+            }
+        }
+        self.remembered_order.push_back(message_id);
+        self.remembered_ids.insert(message_id);
+        true
+    }
+}
+
 /// Trims and validates a display username.
 pub fn normalize_username(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
@@ -146,6 +271,62 @@ mod tests {
         );
         assert!(validate_message_content("   \t  ").is_err());
         assert!(validate_message_content(&"a".repeat(MAX_MESSAGE_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn conversation_protocol_uses_stable_dotted_event_names() {
+        let conversation_id = Uuid::new_v4();
+        let client_id = Uuid::new_v4();
+        let event = ClientEvent::MessageSend {
+            conversation_id,
+            client_id,
+            content: "hello".to_string(),
+        };
+        let json = serde_json::to_value(&event).expect("serialize message.send");
+        assert_eq!(json["type"], "message.send");
+        assert_eq!(json["conversation_id"], conversation_id.to_string());
+        assert_eq!(json["client_id"], client_id.to_string());
+        assert_eq!(
+            serde_json::from_value::<ClientEvent>(json).expect("deserialize message.send"),
+            event
+        );
+
+        let ack = ServerEvent::MessageAck {
+            client_id,
+            message: ConversationMessage {
+                id: Uuid::new_v4(),
+                conversation_id,
+                sender_id: Uuid::new_v4(),
+                sender_username: "ferris".to_string(),
+                client_id,
+                content: "hello".to_string(),
+                created_at: Utc::now(),
+            },
+        };
+        let json = serde_json::to_value(&ack).expect("serialize message.ack");
+        assert_eq!(json["type"], "message.ack");
+        assert_eq!(
+            serde_json::from_value::<ServerEvent>(json).expect("deserialize message.ack"),
+            ack
+        );
+    }
+
+    #[test]
+    fn reconnect_state_replays_pending_ids_and_suppresses_duplicates() {
+        let client_id = Uuid::new_v4();
+        let message_id = Uuid::new_v4();
+        let event = ClientEvent::MessageSend {
+            conversation_id: Uuid::new_v4(),
+            client_id,
+            content: "retry me".to_string(),
+        };
+        let mut state = ReconnectState::default();
+        state.track_send(event.clone());
+        assert_eq!(state.pending_events(), vec![event]);
+        assert!(state.acknowledge(client_id));
+        assert!(state.pending_events().is_empty());
+        assert!(state.should_deliver(message_id));
+        assert!(!state.should_deliver(message_id));
     }
 
     #[test]
