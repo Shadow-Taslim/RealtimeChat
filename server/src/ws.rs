@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{
@@ -6,216 +6,303 @@ use axum::{
         State,
     },
     response::IntoResponse,
+    Extension,
 };
-use chat_shared::{
-    normalize_room, normalize_username, validate_message_content, ClientMessage, ServerMessage,
-};
+use chat_shared::{validate_message_content, ClientEvent, ServerEvent};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{broadcast, mpsc};
+use tokio::{
+    sync::mpsc,
+    time::{interval, Instant, MissedTickBehavior},
+};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::state::AppState;
+use crate::{
+    auth::middleware::AuthContext,
+    connection_manager::{OutboundFrame, OUTBOUND_CAPACITY},
+    error::AppError,
+    services,
+    state::AppState,
+};
 
-/// Upgrades an HTTP request to a bidirectional chat WebSocket connection.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_EVENT_BYTES: usize = 16 * 1024;
+
+/// Upgrades only requests accepted by the same session middleware as protected HTTP APIs.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
+    Extension(context): Extension<AuthContext>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(MAX_EVENT_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state, context.user.id))
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
-    let conn_id = Uuid::new_v4();
-    let (mut ws_sender, mut ws_receiver) = socket.split();
+async fn handle_socket(socket: WebSocket, state: Arc<AppState>, user_id: Uuid) {
+    let connection_id = Uuid::new_v4();
+    let (ws_sender, mut ws_receiver) = socket.split();
+    let (out_tx, out_rx) = mpsc::channel::<OutboundFrame>(OUTBOUND_CAPACITY);
+    let close_signal = state
+        .connections()
+        .register(user_id, connection_id, out_tx.clone())
+        .await;
 
-    // Direct channel for unicast responses (Joined, Error, Pong) and forwarded room broadcasts.
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMessage>();
+    if out_tx
+        .send(OutboundFrame::Event(ServerEvent::Ready {
+            user_id,
+            heartbeat_interval_secs: HEARTBEAT_INTERVAL.as_secs(),
+        }))
+        .await
+        .is_err()
+    {
+        state.connections().unregister(user_id, connection_id).await;
+        return;
+    }
 
-    let writer_task = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            let Ok(json) = serde_json::to_string(&msg) else {
-                continue;
-            };
-            if ws_sender.send(Message::Text(json.into())).await.is_err() {
+    let mut writer_task = tokio::spawn(spawn_writer(ws_sender, out_rx));
+    let mut writer_finished = false;
+    let mut heartbeat = interval(HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+    let mut last_activity = Instant::now();
+
+    loop {
+        tokio::select! {
+            result = &mut writer_task => {
+                writer_finished = true;
+                if let Err(error) = result {
+                    warn!(%connection_id, "WebSocket writer task ended abnormally: {error}");
+                }
                 break;
             }
-        }
-    });
-
-    let mut current_user: Option<String> = None;
-    let mut current_room: Option<String> = None;
-    let mut forward_task: Option<tokio::task::JoinHandle<()>> = None;
-
-    while let Some(frame_result) = ws_receiver.next().await {
-        let frame = match frame_result {
-            Ok(frame) => frame,
-            Err(err) => {
-                debug!(%conn_id, "WebSocket read error: {err}");
+            _ = close_signal.notified() => {
+                let _ = out_tx.try_send(OutboundFrame::Close);
                 break;
             }
-        };
-
-        let text = match frame {
-            Message::Text(utf8) => utf8,
-            Message::Close(_) => break,
-            Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => continue,
-        };
-
-        let client_msg: ClientMessage = match serde_json::from_str(text.as_str()) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                let _ = out_tx.send(ServerMessage::Error {
-                    message: format!("Invalid message payload: {err}"),
-                });
-                continue;
+            _ = heartbeat.tick() => {
+                if last_activity.elapsed() >= HEARTBEAT_TIMEOUT {
+                    debug!(%connection_id, "closing stale WebSocket connection");
+                    let _ = out_tx.try_send(OutboundFrame::Close);
+                    break;
+                }
+                if out_tx.try_send(OutboundFrame::Ping(connection_id.as_bytes().to_vec())).is_err() {
+                    break;
+                }
             }
-        };
-
-        match client_msg {
-            ClientMessage::Ping => {
-                let _ = out_tx.send(ServerMessage::Pong);
-            }
-            ClientMessage::Join { username, room } => {
-                let valid_user = match normalize_username(&username) {
-                    Ok(u) => u,
-                    Err(err) => {
-                        let _ = out_tx.send(ServerMessage::Error {
-                            message: err.to_string(),
-                        });
-                        continue;
-                    }
+            frame_result = ws_receiver.next() => {
+                let Some(frame_result) = frame_result else {
+                    break;
                 };
-                let valid_room = match normalize_room(&room) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let _ = out_tx.send(ServerMessage::Error {
-                            message: err.to_string(),
-                        });
-                        continue;
-                    }
-                };
-
-                if let Some(prev_room) = current_room.take() {
-                    if let Some(task) = forward_task.take() {
-                        task.abort();
-                    }
-                    state.leave_room(conn_id, &prev_room).await;
-                }
-
-                let joined = state.join_room(conn_id, &valid_user, &valid_room).await;
-                current_user = Some(valid_user.clone());
-                current_room = Some(joined.room.clone());
-
-                let _ = out_tx.send(ServerMessage::Joined {
-                    username: valid_user,
-                    room: joined.room,
-                    rooms: joined.rooms,
-                    users: joined.users,
-                    history: joined.history,
-                });
-
-                forward_task = Some(spawn_room_forwarder(joined.rx, out_tx.clone()));
-            }
-            ClientMessage::SwitchRoom { room } => {
-                let Some(ref username) = current_user else {
-                    let _ = out_tx.send(ServerMessage::Error {
-                        message: "Join a room with a username first.".to_string(),
-                    });
-                    continue;
-                };
-
-                let valid_room = match normalize_room(&room) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let _ = out_tx.send(ServerMessage::Error {
-                            message: err.to_string(),
-                        });
-                        continue;
-                    }
-                };
-
-                if current_room.as_deref() == Some(valid_room.as_str()) {
-                    continue;
-                }
-
-                if let Some(task) = forward_task.take() {
-                    task.abort();
-                }
-                if let Some(prev_room) = current_room.take() {
-                    state.leave_room(conn_id, &prev_room).await;
-                }
-
-                let joined = state.join_room(conn_id, username, &valid_room).await;
-                current_room = Some(joined.room.clone());
-
-                let _ = out_tx.send(ServerMessage::Joined {
-                    username: username.clone(),
-                    room: joined.room,
-                    rooms: joined.rooms,
-                    users: joined.users,
-                    history: joined.history,
-                });
-
-                forward_task = Some(spawn_room_forwarder(joined.rx, out_tx.clone()));
-            }
-            ClientMessage::SendMessage { content } => {
-                let (Some(username), Some(room)) = (&current_user, &current_room) else {
-                    let _ = out_tx.send(ServerMessage::Error {
-                        message: "Join a room before sending messages.".to_string(),
-                    });
-                    continue;
-                };
-
-                match validate_message_content(&content) {
-                    Ok(valid_content) => {
-                        state.post_message(room, username, valid_content).await;
-                    }
-                    Err(err) => {
-                        let _ = out_tx.send(ServerMessage::Error {
-                            message: err.to_string(),
-                        });
-                    }
-                }
-            }
-            ClientMessage::Typing { is_typing } => {
-                if let (Some(username), Some(room)) = (&current_user, &current_room) {
-                    state.broadcast_typing(room, username, is_typing).await;
-                }
-            }
-        }
-    }
-
-    if let Some(task) = forward_task.take() {
-        task.abort();
-    }
-    if let Some(room) = current_room.take() {
-        state.leave_room(conn_id, &room).await;
-    }
-
-    drop(out_tx);
-    if let Err(err) = writer_task.await {
-        warn!(%conn_id, "WebSocket writer task ended abnormally: {err}");
-    }
-}
-
-fn spawn_room_forwarder(
-    mut rx: broadcast::Receiver<ServerMessage>,
-    out_tx: mpsc::UnboundedSender<ServerMessage>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(msg) => {
-                    if out_tx.send(msg).is_err() {
+                let frame = match frame_result {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        debug!(%connection_id, "WebSocket read error: {error}");
                         break;
                     }
+                };
+                last_activity = Instant::now();
+
+                match frame {
+                    Message::Text(text) => {
+                        if !handle_text_event(&text, &state, user_id, &out_tx).await {
+                            break;
+                        }
+                    }
+                    Message::Binary(_) => {
+                        if !send_event(
+                            &out_tx,
+                            ServerEvent::error(
+                                "unsupported_frame",
+                                "Use JSON text frames for application events",
+                                None,
+                                false,
+                            ),
+                        ).await {
+                            break;
+                        }
+                    }
+                    Message::Ping(payload) => {
+                        if out_tx.send(OutboundFrame::Pong(payload.to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Pong(_) => {
+                        // Receiving any frame refreshed last_activity above.
+                    }
+                    Message::Close(_) => break,
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    warn!("WebSocket client lagged by {skipped} messages");
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
-    })
+    }
+
+    state.connections().unregister(user_id, connection_id).await;
+    let _ = out_tx.try_send(OutboundFrame::Close);
+    drop(out_tx);
+
+    if !writer_finished
+        && tokio::time::timeout(Duration::from_secs(1), &mut writer_task)
+            .await
+            .is_err()
+    {
+        writer_task.abort();
+    }
+}
+
+async fn spawn_writer(
+    mut sender: futures_util::stream::SplitSink<WebSocket, Message>,
+    mut receiver: mpsc::Receiver<OutboundFrame>,
+) {
+    while let Some(outbound) = receiver.recv().await {
+        let frame = match outbound {
+            OutboundFrame::Event(event) => {
+                let Ok(json) = serde_json::to_string(&event) else {
+                    continue;
+                };
+                Message::Text(json.into())
+            }
+            OutboundFrame::Ping(payload) => Message::Ping(payload.into()),
+            OutboundFrame::Pong(payload) => Message::Pong(payload.into()),
+            OutboundFrame::Close => {
+                let _ = sender.send(Message::Close(None)).await;
+                break;
+            }
+        };
+        if sender.send(frame).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Returns false when the outbound side is closed and the read loop should stop.
+async fn handle_text_event(
+    text: &str,
+    state: &Arc<AppState>,
+    user_id: Uuid,
+    out_tx: &mpsc::Sender<OutboundFrame>,
+) -> bool {
+    let value = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) => value,
+        Err(_) => {
+            return send_event(
+                out_tx,
+                ServerEvent::error(
+                    "invalid_json",
+                    "The event must be a valid JSON object",
+                    None,
+                    false,
+                ),
+            )
+            .await;
+        }
+    };
+    let client_id = value
+        .get("client_id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok());
+
+    let event = match serde_json::from_value::<ClientEvent>(value) {
+        Ok(event) => event,
+        Err(_) => {
+            return send_event(
+                out_tx,
+                ServerEvent::error(
+                    "invalid_event",
+                    "Unknown event type or invalid event fields",
+                    client_id,
+                    false,
+                ),
+            )
+            .await;
+        }
+    };
+
+    match event {
+        ClientEvent::Ping { nonce } => send_event(out_tx, ServerEvent::Pong { nonce }).await,
+        ClientEvent::MessageSend {
+            conversation_id,
+            client_id,
+            content,
+        } => {
+            let content = match validate_message_content(&content) {
+                Ok(content) => content,
+                Err(message) => {
+                    return send_event(
+                        out_tx,
+                        ServerEvent::error("validation_failed", message, Some(client_id), false),
+                    )
+                    .await;
+                }
+            };
+
+            match services::send_message(state, user_id, conversation_id, client_id, &content).await
+            {
+                Ok(persisted) => {
+                    if !send_event(
+                        out_tx,
+                        ServerEvent::MessageAck {
+                            client_id,
+                            message: persisted.message.clone(),
+                        },
+                    )
+                    .await
+                    {
+                        return false;
+                    }
+                    if persisted.created {
+                        state
+                            .connections()
+                            .broadcast(
+                                &persisted.recipient_ids,
+                                ServerEvent::MessageNew {
+                                    message: persisted.message,
+                                },
+                            )
+                            .await;
+                    }
+                    true
+                }
+                Err(error) => send_event(out_tx, message_error(error, client_id)).await,
+            }
+        }
+    }
+}
+
+async fn send_event(out_tx: &mpsc::Sender<OutboundFrame>, event: ServerEvent) -> bool {
+    out_tx.send(OutboundFrame::Event(event)).await.is_ok()
+}
+
+fn message_error(error: AppError, client_id: Uuid) -> ServerEvent {
+    match error {
+        AppError::ConversationNotFound => ServerEvent::error(
+            "conversation_not_found",
+            "Conversation not found",
+            Some(client_id),
+            false,
+        ),
+        AppError::MessageConflict => ServerEvent::error(
+            "message_conflict",
+            "The client message ID was already used for different content",
+            Some(client_id),
+            false,
+        ),
+        AppError::Database(error) => {
+            warn!(%error, "message persistence failed");
+            ServerEvent::error(
+                "database_unavailable",
+                "Message could not be persisted; retry with the same client ID",
+                Some(client_id),
+                true,
+            )
+        }
+        error => {
+            warn!(%error, "unexpected message processing failure");
+            ServerEvent::error(
+                "internal_error",
+                "Message could not be processed",
+                Some(client_id),
+                true,
+            )
+        }
+    }
 }

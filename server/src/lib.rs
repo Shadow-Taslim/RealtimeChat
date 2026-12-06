@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod config;
+pub(crate) mod connection_manager;
 pub mod database;
 pub mod error;
 pub mod handlers;
@@ -12,7 +13,7 @@ pub mod ws;
 
 use std::{path::PathBuf, sync::Arc};
 
-use axum::{routing::get, Router};
+use axum::Router;
 use state::AppState;
 use tower_http::{
     cors::CorsLayer,
@@ -20,11 +21,10 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-/// Builds the Axum router with `/health`, `/ws`, and optional static SPA asset serving.
+/// Builds the Axum router with health, authenticated APIs/WebSocket, and optional SPA assets.
 pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
     let mut router = Router::new()
         .merge(routes::router(state.clone()))
-        .route("/ws", get(ws::ws_handler))
         .with_state(state);
 
     if let Some(dir) = static_dir {

@@ -11,7 +11,10 @@ use crate::{
         PaginatedResponse, PaginationQuery, PublicUserResponse, RegisterRequest, SearchUsersQuery,
         UpdateProfileRequest, UserResponse,
     },
-    repositories::{ConversationRepository, SessionRepository, UserRepository},
+    repositories::{
+        ConversationRepository, MessageRepository, PersistedMessage, SessionRepository,
+        UserRepository,
+    },
     state::AppState,
 };
 
@@ -168,7 +171,7 @@ pub async fn list_conversations(
     let (conversations, total) = ConversationRepository::new(state.database())
         .list_for_user(user_id, pagination.limit(), pagination.offset())
         .await?;
-    Ok(PaginatedResponse::new(conversations, &pagination, total))
+    Ok(PaginatedResponse::new(conversations, total))
 }
 
 pub async fn conversation_details(
@@ -204,5 +207,18 @@ pub async fn remove_conversation_member(
 ) -> Result<(), AppError> {
     ConversationRepository::new(state.database())
         .remove_member(conversation_id, actor_id, member_id)
+        .await
+}
+
+/// Durable message path, kept independent from WebSocket framing and fan-out.
+pub async fn send_message(
+    state: &AppState,
+    sender_id: Uuid,
+    conversation_id: Uuid,
+    client_id: Uuid,
+    content: &str,
+) -> Result<PersistedMessage, AppError> {
+    MessageRepository::new(state.database())
+        .persist_for_member(sender_id, conversation_id, client_id, content)
         .await
 }

@@ -39,7 +39,7 @@ pub async fn require_auth(
     mut request: Request,
     next: Next,
 ) -> Result<Response, AppError> {
-    let token = bearer_token(&request)?;
+    let token = authentication_token(&request)?;
     let claims = token::verify(state.auth_config(), token)?;
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| AppError::Unauthorized)?;
     let session_id = Uuid::parse_str(&claims.sid).map_err(|_| AppError::Unauthorized)?;
@@ -54,6 +54,28 @@ pub async fn require_auth(
         session_id,
     });
     Ok(next.run(request).await)
+}
+
+fn authentication_token(request: &Request) -> Result<&str, AppError> {
+    if request.headers().contains_key(AUTHORIZATION) {
+        return bearer_token(request);
+    }
+
+    // Browser WebSocket constructors cannot set Authorization headers. JWTs use only
+    // base64url characters and dots, so no additional query decoding is necessary.
+    if request.uri().path() == "/ws" {
+        let query = request.uri().query().ok_or(AppError::Unauthorized)?;
+        let mut values = query
+            .split('&')
+            .filter_map(|pair| pair.strip_prefix("access_token="));
+        let token = values.next().ok_or(AppError::Unauthorized)?;
+        if token.is_empty() || values.next().is_some() {
+            return Err(AppError::Unauthorized);
+        }
+        return Ok(token);
+    }
+
+    Err(AppError::Unauthorized)
 }
 
 fn bearer_token(request: &Request) -> Result<&str, AppError> {

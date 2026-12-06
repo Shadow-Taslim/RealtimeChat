@@ -6,7 +6,7 @@ use axum::{
     Router,
 };
 
-use crate::{auth, handlers, state::AppState};
+use crate::{auth, handlers, state::AppState, ws};
 
 pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     let public_auth = Router::new()
@@ -17,6 +17,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             auth::middleware::rate_limit,
         ));
     let protected = Router::new()
+        .route("/ws", get(ws::ws_handler))
         .route("/api/auth/me", get(handlers::me))
         .route("/api/auth/logout", post(handlers::logout))
         .route("/api/users/me", patch(handlers::update_profile))

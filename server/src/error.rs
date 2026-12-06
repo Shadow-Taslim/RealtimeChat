@@ -53,6 +53,8 @@ pub enum AppError {
     InvalidMembership,
     #[error("conversation membership already exists")]
     MembershipConflict,
+    #[error("client message ID was already used for different content")]
+    MessageConflict,
     #[error("authentication rate limit exceeded")]
     RateLimited { retry_after: u64 },
     #[error("password processing failed")]
@@ -144,6 +146,11 @@ impl IntoResponse for AppError {
                 StatusCode::CONFLICT,
                 "membership_conflict",
                 "One or more users are already conversation members",
+            ),
+            Self::MessageConflict => (
+                StatusCode::CONFLICT,
+                "message_conflict",
+                "The client message ID was already used for different content",
             ),
             Self::RateLimited {
                 retry_after: seconds,
