@@ -171,7 +171,7 @@ pub async fn list_conversations(
     let (conversations, total) = ConversationRepository::new(state.database())
         .list_for_user(user_id, pagination.limit(), pagination.offset())
         .await?;
-    Ok(PaginatedResponse::new(conversations, total))
+    Ok(PaginatedResponse::new(conversations, &pagination, total))
 }
 
 pub async fn conversation_details(
