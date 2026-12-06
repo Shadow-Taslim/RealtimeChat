@@ -1,15 +1,15 @@
 # RustChat — Real-Time Chat Application
 
-A full-stack, real-time multi-room chat application built in Rust. The **PulseChat** browser client uses Leptos 0.8, and the backend uses Axum 0.8, Tokio, SQLx, and PostgreSQL.
+A full-stack, real-time direct and group chat application built in Rust. The **PulseChat** browser client uses Leptos 0.8, and the backend uses Axum 0.8, Tokio, SQLx, and PostgreSQL.
 
 ## Current Features
 
-- Real-time bidirectional WebSocket messaging.
-- Pre-seeded rooms (`#general`, `#rust`, `#leptos`, `#random`) and on-demand room creation.
-- In-memory replay of up to 100 recent messages per room.
-- Online users, live room counts, join/leave notices, and typing indicators.
-- Shared type-safe client/server protocol and validation in `chat-shared`.
-- Automatic client reconnection with exponential backoff.
+- Authenticated Axum WebSocket messaging for direct and group conversations.
+- PostgreSQL-backed durable messages with membership-checked inserts.
+- Idempotent `message.send` retries using per-user client UUIDs and `message.ack` responses.
+- Membership-scoped `message.new` fan-out to every active socket belonging to conversation members.
+- Bounded per-connection queues, stale/backlogged connection eviction, and ping/pong heartbeats.
+- Shared type-safe events and reconnect/deduplication state in `chat-shared`.
 - Validated environment configuration and structured tracing.
 - SQLx PostgreSQL connection pooling and startup migrations.
 - Database-backed `GET /health` endpoint with safe error responses.
@@ -23,7 +23,7 @@ A full-stack, real-time multi-room chat application built in Rust. The **PulseCh
 - Paginated, membership-scoped conversation lists and public-only member details.
 - Conversation foreign keys, role constraints, uniqueness rules, and lookup indexes.
 
-Chat messages remain in memory in this project stage; PostgreSQL chat persistence is not implemented. The authentication API is available, but the browser client does not use it yet.
+PostgreSQL is the source of truth for messages; active in-memory connections are used only for delivery. The legacy Leptos room UI and its old protocol types remain in the workspace, but the browser UI has not yet been migrated to the authenticated conversation endpoint.
 
 ## Workspace Architecture
 
@@ -38,16 +38,17 @@ Chat messages remain in memory in this project stage; PostgreSQL chat persistenc
 │   ├── migrations/              # Versioned SQLx migrations
 │   ├── src/
 │   │   ├── auth/                # Argon2, JWT, session middleware, rate limiting
-│   │   ├── repositories/        # SQLx user, session, and conversation persistence
+│   │   ├── repositories/        # SQLx user, session, conversation, and message persistence
 │   │   ├── config.rs            # Typed environment configuration
+│   │   ├── connection_manager.rs # User-scoped bounded socket fan-out
 │   │   ├── database.rs          # PostgreSQL pool, pings, migrations, shutdown
 │   │   ├── error.rs             # Startup and sanitized HTTP error handling
 │   │   ├── handlers.rs          # Health, auth, user, and conversation handlers
 │   │   ├── models.rs            # Validated requests and safe response models
 │   │   ├── routes.rs            # Public and protected route composition
-│   │   ├── services.rs          # Authentication, profile, and conversation logic
-│   │   ├── state.rs             # Shared auth configuration and in-memory rooms
-│   │   ├── ws.rs                # Existing WebSocket behavior
+│   │   ├── services.rs          # Authentication, profile, conversation, and message logic
+│   │   ├── state.rs             # Shared database, auth, and connection-manager state
+│   │   ├── ws.rs                # Authenticated protocol, heartbeat, and error handling
 │   │   ├── lib.rs               # Router assembly and middleware
 │   │   └── main.rs              # Async startup and resource lifecycle
 │   └── tests/                   # Auth, conversation, health, and WebSocket tests
@@ -104,7 +105,7 @@ sqlx migrate run --source server/migrations
 The server listens on `http://127.0.0.1:3000` by default and exposes:
 
 - `GET /health` — checks the PostgreSQL connection.
-- `GET /ws` — existing chat WebSocket endpoint.
+- `GET /ws` — authenticated conversation WebSocket endpoint.
 - `POST /api/auth/register` — creates an account.
 - `POST /api/auth/login` — creates a session and returns an access token.
 - `GET /api/auth/me` — returns the authenticated user.
@@ -241,7 +242,7 @@ cd client
 trunk serve --open
 ```
 
-Trunk serves the client at `http://127.0.0.1:8080` and proxies `/ws` and `/health` to `127.0.0.1:3000`. Open multiple browser tabs to test real-time rooms and presence.
+Trunk serves the legacy room UI at `http://127.0.0.1:8080` and proxies `/ws` and `/health` to `127.0.0.1:3000`. Use an authenticated WebSocket client and the Week 4 protocol below to test durable conversation messaging until the browser UI is migrated.
 
 ## Single-Binary Production Build
 
@@ -265,28 +266,60 @@ cargo test --workspace
 cargo build --workspace
 ```
 
-Configuration and WebSocket tests do not need a running database. Health, authentication, and conversation integration tests run when `DATABASE_URL` or `TEST_DATABASE_URL` is set; otherwise they print a skip message. Use a disposable test database when setting `TEST_DATABASE_URL`. Authentication coverage includes registration, login, invalid credentials, duplicate identities, expired and invalid tokens, protected routes, logout revocation, password storage, validation, and rate limiting. Week 3 coverage includes public-field privacy, profile updates, search and conversation pagination, concurrent direct-chat deduplication, member-only visibility, owner/member authorization, unknown and duplicate users, transactional batch behavior, member removal, and schema indexes/foreign keys.
+Configuration and unauthenticated-upgrade tests do not need a running database. Health, authentication, conversation, and database-backed WebSocket tests run when `DATABASE_URL` or `TEST_DATABASE_URL` is set; otherwise they print a skip message. Use a disposable test database when setting `TEST_DATABASE_URL`. Authentication coverage includes registration, login, invalid credentials, duplicate identities, expired and invalid tokens, protected routes, logout revocation, password storage, validation, and rate limiting. Week 3 coverage includes public-field privacy, profile updates, search and conversation pagination, concurrent direct-chat deduplication, member-only visibility, owner/member authorization, unknown and duplicate users, transactional batch behavior, member removal, and schema indexes/foreign keys. Week 4 tests use real PostgreSQL and WebSocket connections to verify bidirectional delivery, durable rows, nonmember isolation, idempotent retries, client-ID conflicts, malformed/unknown events, application and protocol heartbeats, reconnect behavior, and stale-connection cleanup.
 
-## WebSocket Protocol (`chat-shared`)
+## Authenticated WebSocket Protocol (`chat-shared`)
 
-Messages are JSON-encoded with a `type` discriminator using `snake_case`.
+Connect to `/ws` with the same `Authorization: Bearer <jwt>` header used by protected APIs. Browser clients that cannot set an upgrade header may use `/ws?access_token=<jwt>`; always use `wss://` outside local development because query credentials are sensitive. Missing, invalid, expired, or revoked authentication rejects the upgrade with HTTP `401` before any socket is registered.
+
+Application events are JSON text frames with a `type` discriminator. On connection, the server sends:
+
+```json
+{ "type": "ready", "user_id": "<uuid>", "heartbeat_interval_secs": 30 }
+```
 
 ### Client → Server
 
-- `join`: `{ "type": "join", "username": "ferris", "room": "general" }`
-- `switch_room`: `{ "type": "switch_room", "room": "rust" }`
-- `send_message`: `{ "type": "send_message", "content": "Hello!" }`
-- `typing`: `{ "type": "typing", "is_typing": true }`
-- `ping`: `{ "type": "ping" }`
+Send one durable message with a fresh random `client_id` per logical message:
+
+```json
+{
+  "type": "message.send",
+  "conversation_id": "<uuid>",
+  "client_id": "<uuid>",
+  "content": "Hello!"
+}
+```
+
+Content is trimmed and must contain 1–2000 characters. The server checks conversation membership and inserts the row in one SQL operation. A unique `(sender_id, client_id)` constraint makes retries idempotent. Reusing the same client ID for different content or a different conversation returns `message_conflict`.
+
+Application heartbeats use `{ "type": "ping", "nonce": "optional" }`. The server also emits WebSocket protocol pings every 30 seconds and closes connections with no inbound activity for 90 seconds. Malformed JSON, unknown events, invalid fields, and binary application frames receive errors without terminating an otherwise healthy connection.
 
 ### Server → Client
 
-- `joined`: Room snapshot with username, room summaries, users, and history.
-- `message`: User or system chat message.
-- `room_state`: Updated room summaries and active users.
-- `user_typing`: Ephemeral typing event.
-- `error`: Validation or protocol error.
-- `pong`: Heartbeat response.
+A successful first send returns `message.ack` to the sending socket and `message.new` to every active socket whose authenticated user is a conversation member:
+
+```json
+{
+  "type": "message.ack",
+  "client_id": "<uuid>",
+  "message": {
+    "id": "<uuid>",
+    "conversation_id": "<uuid>",
+    "sender_id": "<uuid>",
+    "sender_username": "ferris_1",
+    "client_id": "<uuid>",
+    "content": "Hello!",
+    "created_at": "<rfc3339-timestamp>"
+  }
+}
+```
+
+`message.new` contains the same `message` object. The sender also receives it, so clients should deduplicate by message `id`. A retry of an already persisted event returns the original `message.ack` without another database insert or `message.new` broadcast.
+
+Other events are `pong` and structured `error`. Errors contain `code`, a safe `message`, optional `client_id`, and `retryable`. Codes include `invalid_json`, `invalid_event`, `unsupported_frame`, `validation_failed`, `conversation_not_found`, `message_conflict`, `database_unavailable`, and `internal_error`. For nonmembers, `conversation_not_found` avoids revealing private conversation existence. Retryable persistence failures require the same `client_id` on retry.
+
+`ReconnectState` in `chat-shared` implements the client-side contract: `track_send` retains pending events, `pending_events` replays them after reconnect, `acknowledge` removes confirmed sends, and `should_deliver` suppresses duplicate message IDs. Delivery is an in-memory optimization only; fan-out occurs after PostgreSQL commits. Bounded queues disconnect stale or backlogged sockets, and no connection-manager lock is held across database operations or socket writes.
 
 ## License
 

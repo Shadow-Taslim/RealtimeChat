@@ -1,213 +1,409 @@
 mod common;
 
-use chat_server::build_router;
-use chat_shared::{ClientMessage, MessageKind, ServerMessage};
-use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpListener;
-use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
+use std::{env, sync::Arc, time::Duration};
 
-async fn spawn_test_server() -> String {
-    let app = build_router(common::app_state(), None);
+use axum::http::{header::AUTHORIZATION, HeaderValue};
+use chat_server::{
+    build_router,
+    database::Database,
+    models::{LoginRequest, RegisterRequest},
+    services,
+    state::AppState,
+};
+use chat_shared::{ClientEvent, ServerEvent};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use sqlx::{postgres::PgPoolOptions, PgPool};
+use tokio::{net::TcpListener, time::timeout};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, Message as WsMessage},
+    MaybeTlsStream, WebSocketStream,
+};
+use uuid::Uuid;
+
+const PASSWORD: &str = "correct horse battery 1";
+type TestSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct TestContext {
+    state: Arc<AppState>,
+    pool: PgPool,
+    url: String,
+}
+
+struct TestUser {
+    id: Uuid,
+    token: String,
+}
+
+async fn spawn_test_server(state: Arc<AppState>) -> String {
+    let app = build_router(state, None);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("local addr");
+    let address = listener.local_addr().expect("local address");
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve test app");
     });
-    format!("ws://{addr}/ws")
+    format!("ws://{address}/ws")
 }
 
-async fn send_client(
-    tx: &mut futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-        WsMessage,
-    >,
-    msg: ClientMessage,
-) {
-    let json = serde_json::to_string(&msg).expect("serialize client msg");
-    tx.send(WsMessage::Text(json.into()))
+async fn setup() -> Option<TestContext> {
+    dotenvy::dotenv().ok();
+    let database_url = match env::var("TEST_DATABASE_URL").or_else(|_| env::var("DATABASE_URL")) {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("skipping WebSocket integration test: set DATABASE_URL or TEST_DATABASE_URL");
+            return None;
+        }
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect(&database_url)
         .await
-        .expect("send ws frame");
+        .expect("connect to WebSocket test database");
+    let database = Database::from_pool(pool.clone());
+    database.migrate().await.expect("run WebSocket migrations");
+    let state = Arc::new(AppState::new(database, common::auth_config()).expect("test app state"));
+    let url = spawn_test_server(state.clone()).await;
+    Some(TestContext { state, pool, url })
 }
 
-async fn recv_server(
-    rx: &mut futures_util::stream::SplitStream<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-    >,
-) -> ServerMessage {
-    while let Some(frame) = rx.next().await {
-        let msg = frame.expect("ws frame ok");
-        if let WsMessage::Text(text) = msg {
-            return serde_json::from_str(text.as_str()).expect("deserialize server msg");
+async fn create_user(state: &AppState) -> TestUser {
+    let unique = Uuid::new_v4().simple().to_string();
+    let email = format!("ws_{}@example.com", &unique[..16]);
+    let user = services::register(
+        state,
+        RegisterRequest {
+            username: format!("ws_{}", &unique[..12]),
+            email: email.clone(),
+            password: PASSWORD.to_string(),
         }
+        .normalized(),
+    )
+    .await
+    .expect("register WebSocket user");
+    let auth = services::login(
+        state,
+        LoginRequest {
+            email: email.clone(),
+            password: PASSWORD.to_string(),
+        }
+        .normalized(),
+    )
+    .await
+    .expect("login WebSocket user");
+    TestUser {
+        id: user.id,
+        token: auth.access_token,
     }
-    panic!("websocket closed unexpectedly");
 }
 
-#[tokio::test]
-async fn real_time_broadcast_and_room_isolation() {
-    let url = spawn_test_server().await;
+async fn direct_conversation(state: &AppState, first: Uuid, second: Uuid) -> Uuid {
+    services::create_direct_conversation(state, first, second)
+        .await
+        .expect("create direct conversation")
+        .conversation
+        .id
+}
 
-    let (ws_alice, _) = connect_async(&url).await.expect("alice connect");
-    let (mut alice_tx, mut alice_rx) = ws_alice.split();
-
-    let (ws_bob, _) = connect_async(&url).await.expect("bob connect");
-    let (mut bob_tx, mut bob_rx) = ws_bob.split();
-
-    let (ws_carol, _) = connect_async(&url).await.expect("carol connect");
-    let (mut carol_tx, mut carol_rx) = ws_carol.split();
-
-    // Alice joins #general
-    send_client(
-        &mut alice_tx,
-        ClientMessage::Join {
-            username: "Alice".into(),
-            room: "general".into(),
-        },
-    )
-    .await;
-
-    match recv_server(&mut alice_rx).await {
-        ServerMessage::Joined {
-            username,
-            room,
-            users,
-            ..
-        } => {
-            assert_eq!(username, "Alice");
-            assert_eq!(room, "general");
-            assert_eq!(users, vec!["Alice".to_string()]);
-        }
-        other => panic!("expected Joined, got {other:?}"),
+async fn connect(url: &str, token: &str) -> TestSocket {
+    let mut request = url.into_client_request().expect("WebSocket request");
+    request.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("authorization header"),
+    );
+    let (mut socket, response) = connect_async(request)
+        .await
+        .expect("authenticated WebSocket");
+    assert_eq!(response.status(), 101);
+    match receive_event(&mut socket).await {
+        ServerEvent::Ready { .. } => socket,
+        other => panic!("expected ready event, got {other:?}"),
     }
+}
 
-    // Bob joins #general
-    send_client(
-        &mut bob_tx,
-        ClientMessage::Join {
-            username: "Bob".into(),
-            room: "general".into(),
-        },
-    )
-    .await;
-
-    match recv_server(&mut bob_rx).await {
-        ServerMessage::Joined { users, .. } => {
-            assert_eq!(users, vec!["Alice".to_string(), "Bob".to_string()]);
-        }
-        other => panic!("expected Joined for Bob, got {other:?}"),
+async fn connect_with_query_token(url: &str, token: &str) -> TestSocket {
+    let (mut socket, response) = connect_async(format!("{url}?access_token={token}"))
+        .await
+        .expect("query-authenticated WebSocket");
+    assert_eq!(response.status(), 101);
+    match receive_event(&mut socket).await {
+        ServerEvent::Ready { .. } => socket,
+        other => panic!("expected ready event, got {other:?}"),
     }
+}
 
-    // Carol joins #rust (different room)
-    send_client(
-        &mut carol_tx,
-        ClientMessage::Join {
-            username: "Carol".into(),
-            room: "rust".into(),
-        },
-    )
-    .await;
+async fn send_event(socket: &mut TestSocket, event: ClientEvent) {
+    let json = serde_json::to_string(&event).expect("serialize client event");
+    socket
+        .send(WsMessage::Text(json.into()))
+        .await
+        .expect("send client event");
+}
 
-    match recv_server(&mut carol_rx).await {
-        ServerMessage::Joined { room, users, .. } => {
-            assert_eq!(room, "rust");
-            assert_eq!(users, vec!["Carol".to_string()]);
-        }
-        other => panic!("expected Joined for Carol, got {other:?}"),
-    }
-
-    // Alice sends a message in #general
-    send_client(
-        &mut alice_tx,
-        ClientMessage::SendMessage {
-            content: "Hello Bob from Leptos!".into(),
-        },
-    )
-    .await;
-
-    // Bob should receive Alice's message (after Bob's join/roomstate frames)
-    let mut bob_saw_alice_msg = false;
-    for _ in 0..5 {
-        if let ServerMessage::Message { message } = recv_server(&mut bob_rx).await {
-            if message.kind == MessageKind::User && message.sender == "Alice" {
-                assert_eq!(message.content, "Hello Bob from Leptos!");
-                bob_saw_alice_msg = true;
-                break;
+async fn receive_event(socket: &mut TestSocket) -> ServerEvent {
+    timeout(Duration::from_secs(5), async {
+        while let Some(frame) = socket.next().await {
+            match frame.expect("read WebSocket frame") {
+                WsMessage::Text(text) => {
+                    return serde_json::from_str(text.as_str()).expect("deserialize server event");
+                }
+                WsMessage::Ping(_) | WsMessage::Pong(_) => {}
+                WsMessage::Close(_) => panic!("WebSocket closed unexpectedly"),
+                _ => {}
             }
         }
-    }
-    assert!(bob_saw_alice_msg, "Bob should receive Alice's message");
+        panic!("WebSocket stream ended unexpectedly");
+    })
+    .await
+    .expect("timed out waiting for server event")
+}
 
-    // Alice switches to #rust and sees Carol + Carol's join history
-    send_client(
-        &mut alice_tx,
-        ClientMessage::SwitchRoom {
-            room: "rust".into(),
-        },
-    )
-    .await;
+async fn expect_no_event(socket: &mut TestSocket) {
+    let result = timeout(Duration::from_millis(250), socket.next()).await;
+    assert!(
+        result.is_err(),
+        "unexpected unauthorized/duplicate event: {result:?}"
+    );
+}
 
-    let mut alice_switched = false;
-    for _ in 0..10 {
-        if let ServerMessage::Joined {
-            room,
-            users,
-            history,
-            ..
-        } = recv_server(&mut alice_rx).await
-        {
-            assert_eq!(room, "rust");
-            assert_eq!(users, vec!["Alice".to_string(), "Carol".to_string()]);
-            assert!(
-                history
-                    .iter()
-                    .any(|m| m.content.contains("Carol joined #rust")),
-                "expected Carol's join event in #rust history"
-            );
-            alice_switched = true;
-            break;
-        }
+fn assert_error(event: ServerEvent, expected_code: &str) {
+    match event {
+        ServerEvent::Error { code, .. } => assert_eq!(code, expected_code),
+        other => panic!("expected {expected_code} error, got {other:?}"),
     }
-    assert!(alice_switched, "Alice should receive Joined for #rust");
 }
 
 #[tokio::test]
-async fn empty_message_returns_validation_error() {
-    let url = spawn_test_server().await;
-    let (ws, _) = connect_async(&url).await.expect("connect");
-    let (mut tx, mut rx) = ws.split();
+async fn websocket_rejects_missing_and_invalid_authentication() {
+    let url = spawn_test_server(common::app_state()).await;
+    connect_async(&url)
+        .await
+        .expect_err("missing token must reject upgrade");
+    connect_async(format!("{url}?access_token=not-a-valid-jwt"))
+        .await
+        .expect_err("invalid token must reject upgrade");
+}
 
-    send_client(
-        &mut tx,
-        ClientMessage::Join {
-            username: "Tester".into(),
-            room: "general".into(),
-        },
-    )
-    .await;
-    let _ = recv_server(&mut rx).await; // Joined
+#[tokio::test]
+async fn members_exchange_persistent_messages_and_nonmembers_are_isolated() {
+    let Some(context) = setup().await else {
+        return;
+    };
+    let alice = create_user(&context.state).await;
+    let bob = create_user(&context.state).await;
+    let carol = create_user(&context.state).await;
+    let conversation_id = direct_conversation(&context.state, alice.id, bob.id).await;
 
-    send_client(
-        &mut tx,
-        ClientMessage::SendMessage {
-            content: "   ".into(),
-        },
-    )
-    .await;
+    let mut alice_socket = connect(&context.url, &alice.token).await;
+    let mut bob_socket = connect(&context.url, &bob.token).await;
+    let mut carol_socket = connect(&context.url, &carol.token).await;
 
-    let mut validation_error = None;
-    for _ in 0..5 {
-        if let ServerMessage::Error { message } = recv_server(&mut rx).await {
-            validation_error = Some(message);
-            break;
+    let alice_client_id = Uuid::new_v4();
+    let alice_send = ClientEvent::MessageSend {
+        conversation_id,
+        client_id: alice_client_id,
+        content: "  Hello Bob  ".to_string(),
+    };
+    send_event(&mut alice_socket, alice_send.clone()).await;
+
+    let persisted_id = match receive_event(&mut alice_socket).await {
+        ServerEvent::MessageAck { client_id, message } => {
+            assert_eq!(client_id, alice_client_id);
+            assert_eq!(message.content, "Hello Bob");
+            assert_eq!(message.sender_id, alice.id);
+            message.id
         }
+        other => panic!("expected Alice acknowledgement, got {other:?}"),
+    };
+    match receive_event(&mut alice_socket).await {
+        ServerEvent::MessageNew { message } => assert_eq!(message.id, persisted_id),
+        other => panic!("expected Alice message.new, got {other:?}"),
+    }
+    match receive_event(&mut bob_socket).await {
+        ServerEvent::MessageNew { message } => {
+            assert_eq!(message.id, persisted_id);
+            assert_eq!(message.content, "Hello Bob");
+        }
+        other => panic!("expected Bob message.new, got {other:?}"),
+    }
+    expect_no_event(&mut carol_socket).await;
+
+    let bob_client_id = Uuid::new_v4();
+    send_event(
+        &mut bob_socket,
+        ClientEvent::MessageSend {
+            conversation_id,
+            client_id: bob_client_id,
+            content: "Hello Alice".to_string(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        receive_event(&mut bob_socket).await,
+        ServerEvent::MessageAck { .. }
+    ));
+    assert!(matches!(
+        receive_event(&mut bob_socket).await,
+        ServerEvent::MessageNew { .. }
+    ));
+    match receive_event(&mut alice_socket).await {
+        ServerEvent::MessageNew { message } => {
+            assert_eq!(message.sender_id, bob.id);
+            assert_eq!(message.content, "Hello Alice");
+        }
+        other => panic!("expected Bob's reply, got {other:?}"),
     }
 
-    let message = validation_error.expect("validation error after unrelated room broadcasts");
-    assert!(message.contains("empty"));
+    // A reconnect retry uses the same client ID: acknowledge the original row, but do not rebroadcast.
+    send_event(&mut alice_socket, alice_send).await;
+    match receive_event(&mut alice_socket).await {
+        ServerEvent::MessageAck { message, .. } => assert_eq!(message.id, persisted_id),
+        other => panic!("expected idempotent retry acknowledgement, got {other:?}"),
+    }
+    expect_no_event(&mut alice_socket).await;
+    expect_no_event(&mut bob_socket).await;
+
+    send_event(
+        &mut alice_socket,
+        ClientEvent::MessageSend {
+            conversation_id,
+            client_id: alice_client_id,
+            content: "different payload".to_string(),
+        },
+    )
+    .await;
+    assert_error(receive_event(&mut alice_socket).await, "message_conflict");
+
+    send_event(
+        &mut carol_socket,
+        ClientEvent::MessageSend {
+            conversation_id,
+            client_id: Uuid::new_v4(),
+            content: "unauthorized".to_string(),
+        },
+    )
+    .await;
+    assert_error(
+        receive_event(&mut carol_socket).await,
+        "conversation_not_found",
+    );
+    expect_no_event(&mut alice_socket).await;
+    expect_no_event(&mut bob_socket).await;
+
+    let messages = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT id, content FROM messages WHERE conversation_id = $1 ORDER BY created_at, id",
+    )
+    .bind(conversation_id)
+    .fetch_all(&context.pool)
+    .await
+    .expect("load persisted messages");
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].0, persisted_id);
+    assert_eq!(messages[0].1, "Hello Bob");
+    assert_eq!(messages[1].1, "Hello Alice");
+}
+
+#[tokio::test]
+async fn invalid_events_heartbeat_reconnect_and_disconnect_cleanup_are_safe() {
+    let Some(context) = setup().await else {
+        return;
+    };
+    let user = create_user(&context.state).await;
+    let mut socket = connect_with_query_token(&context.url, &user.token).await;
+
+    socket
+        .send(WsMessage::Text("{not-json".into()))
+        .await
+        .expect("send malformed JSON");
+    assert_error(receive_event(&mut socket).await, "invalid_json");
+
+    socket
+        .send(WsMessage::Text(
+            json!({"type": "message.unknown"}).to_string().into(),
+        ))
+        .await
+        .expect("send unknown event");
+    assert_error(receive_event(&mut socket).await, "invalid_event");
+
+    socket
+        .send(WsMessage::Binary(vec![1, 2, 3].into()))
+        .await
+        .expect("send unsupported binary frame");
+    assert_error(receive_event(&mut socket).await, "unsupported_frame");
+
+    send_event(
+        &mut socket,
+        ClientEvent::MessageSend {
+            conversation_id: Uuid::new_v4(),
+            client_id: Uuid::new_v4(),
+            content: "   ".to_string(),
+        },
+    )
+    .await;
+    assert_error(receive_event(&mut socket).await, "validation_failed");
+
+    send_event(
+        &mut socket,
+        ClientEvent::Ping {
+            nonce: Some("application-heartbeat".to_string()),
+        },
+    )
+    .await;
+    match receive_event(&mut socket).await {
+        ServerEvent::Pong { nonce } => {
+            assert_eq!(nonce.as_deref(), Some("application-heartbeat"));
+        }
+        other => panic!("expected application pong, got {other:?}"),
+    }
+
+    socket
+        .send(WsMessage::Ping(vec![7, 8, 9].into()))
+        .await
+        .expect("send protocol ping");
+    let protocol_pong = timeout(Duration::from_secs(2), async {
+        while let Some(frame) = socket.next().await {
+            if let WsMessage::Pong(payload) = frame.expect("read protocol pong") {
+                return payload;
+            }
+        }
+        panic!("stream ended before protocol pong");
+    })
+    .await
+    .expect("protocol pong timeout");
+    assert_eq!(protocol_pong.as_ref(), &[7, 8, 9]);
+
+    let mut second_socket = connect(&context.url, &user.token).await;
+    assert_eq!(context.state.active_connection_count(user.id).await, 2);
+    drop(socket);
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if context.state.active_connection_count(user.id).await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first stale connection was not removed");
+
+    // The surviving authenticated session remains usable after the other socket disconnects.
+    send_event(&mut second_socket, ClientEvent::Ping { nonce: None }).await;
+    assert!(matches!(
+        receive_event(&mut second_socket).await,
+        ServerEvent::Pong { .. }
+    ));
+    drop(second_socket);
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if context.state.active_connection_count(user.id).await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("last stale connection was not removed");
 }
