@@ -102,11 +102,20 @@ pub struct ReadReceipt {
     pub last_read_at: DateTime<Utc>,
 }
 
-/// Authenticated conversation events accepted by the Week 4 WebSocket endpoint.
+/// Presence visible only to the user and members who share a conversation with them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceState {
+    pub user_id: Uuid,
+    pub online: bool,
+    pub last_seen_at: DateTime<Utc>,
+}
+
+/// Authenticated conversation events accepted by the WebSocket endpoint.
 ///
 /// Clients must generate one UUID per logical send and retain it until `message.ack`.
 /// Retrying the same event after reconnect is safe; the server acknowledges the existing
-/// row instead of inserting or broadcasting a duplicate.
+/// row instead of inserting or broadcasting a duplicate. Typing events are transient and
+/// are never queued for reconnect replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClientEvent {
@@ -121,6 +130,10 @@ pub enum ClientEvent {
         conversation_id: Uuid,
         message_id: Uuid,
     },
+    #[serde(rename = "typing.start")]
+    TypingStart { conversation_id: Uuid },
+    #[serde(rename = "typing.stop")]
+    TypingStop { conversation_id: Uuid },
     #[serde(rename = "ping")]
     Ping { nonce: Option<String> },
 }
@@ -151,6 +164,21 @@ pub enum ServerEvent {
     },
     #[serde(rename = "message.read")]
     MessageRead { receipt: ReadReceipt },
+    #[serde(rename = "presence.snapshot")]
+    PresenceSnapshot { users: Vec<PresenceState> },
+    #[serde(rename = "presence.changed")]
+    PresenceChanged { presence: PresenceState },
+    #[serde(rename = "typing.start")]
+    TypingStart {
+        conversation_id: Uuid,
+        user_id: Uuid,
+        expires_at: DateTime<Utc>,
+    },
+    #[serde(rename = "typing.stop")]
+    TypingStop {
+        conversation_id: Uuid,
+        user_id: Uuid,
+    },
     #[serde(rename = "error")]
     Error {
         code: String,
@@ -339,6 +367,57 @@ mod tests {
             serde_json::from_value::<ServerEvent>(json).expect("deserialize message.ack"),
             ack
         );
+    }
+
+    #[test]
+    fn presence_and_typing_protocol_round_trips_dotted_events() {
+        let user_id = Uuid::new_v4();
+        let conversation_id = Uuid::new_v4();
+        for event in [
+            ClientEvent::TypingStart { conversation_id },
+            ClientEvent::TypingStop { conversation_id },
+        ] {
+            let json = serde_json::to_value(&event).expect("serialize typing client event");
+            assert!(json["type"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("typing.")));
+            assert_eq!(
+                serde_json::from_value::<ClientEvent>(json).expect("deserialize typing event"),
+                event
+            );
+        }
+
+        let presence = PresenceState {
+            user_id,
+            online: true,
+            last_seen_at: Utc::now(),
+        };
+        for event in [
+            ServerEvent::PresenceSnapshot {
+                users: vec![presence.clone()],
+            },
+            ServerEvent::PresenceChanged {
+                presence: presence.clone(),
+            },
+            ServerEvent::TypingStart {
+                conversation_id,
+                user_id,
+                expires_at: Utc::now(),
+            },
+            ServerEvent::TypingStop {
+                conversation_id,
+                user_id,
+            },
+        ] {
+            let json = serde_json::to_value(&event).expect("serialize realtime server event");
+            assert!(json["type"].as_str().is_some_and(|name| {
+                name.starts_with("presence.") || name.starts_with("typing.")
+            }));
+            assert_eq!(
+                serde_json::from_value::<ServerEvent>(json).expect("deserialize server event"),
+                event
+            );
+        }
     }
 
     #[test]
