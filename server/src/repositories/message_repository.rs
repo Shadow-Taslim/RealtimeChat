@@ -1,4 +1,4 @@
-use chat_shared::ConversationMessage;
+use chat_shared::{ConversationMessage, ReadReceipt};
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::{
     database::Database,
     error::AppError,
-    models::{MessageCursor, MessageHistoryResponse, MessageRecord},
+    models::{MessageCursor, MessageHistoryResponse, MessageRecord, ReadReceiptRecord},
 };
 
 const MESSAGE_COLUMNS: &str = "m.id, m.sequence, m.conversation_id, m.sender_id, \
@@ -35,6 +35,12 @@ pub struct DeletedMessage {
     pub message_id: Uuid,
     pub deleted_at: DateTime<Utc>,
     pub recipient_ids: Vec<Uuid>,
+}
+
+pub struct ReadUpdate {
+    pub receipt: ReadReceipt,
+    pub recipient_ids: Vec<Uuid>,
+    pub changed: bool,
 }
 
 impl MessageRepository {
@@ -265,6 +271,73 @@ impl MessageRepository {
             message_id,
             deleted_at,
             recipient_ids,
+        })
+    }
+
+    /// Advances a member's read position atomically. Concurrent older receipts are no-ops.
+    pub async fn mark_read(
+        &self,
+        user_id: Uuid,
+        conversation_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<ReadUpdate, AppError> {
+        let mut transaction = self.pool.begin().await?;
+        self.ensure_member(&mut transaction, conversation_id, user_id)
+            .await?;
+        let target_sequence = sqlx::query_scalar::<_, i64>(
+            "SELECT sequence FROM messages WHERE id = $1 AND conversation_id = $2",
+        )
+        .bind(message_id)
+        .bind(conversation_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(AppError::MessageNotFound)?;
+
+        let updated = sqlx::query_as::<_, ReadReceiptRecord>(
+            "INSERT INTO conversation_reads AS reads ( \
+                 conversation_id, user_id, last_read_message_id, last_read_at \
+             ) VALUES ($1, $2, $3, NOW()) \
+             ON CONFLICT (conversation_id, user_id) DO UPDATE SET \
+                 last_read_message_id = EXCLUDED.last_read_message_id, \
+                 last_read_at = NOW() \
+             WHERE ( \
+                 SELECT current_message.sequence FROM messages AS current_message \
+                 WHERE current_message.id = reads.last_read_message_id \
+             ) < $4 \
+             RETURNING conversation_id, user_id, last_read_message_id, last_read_at",
+        )
+        .bind(conversation_id)
+        .bind(user_id)
+        .bind(message_id)
+        .bind(target_sequence)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        let (receipt, changed) = if let Some(updated) = updated {
+            (updated, true)
+        } else {
+            (
+                sqlx::query_as::<_, ReadReceiptRecord>(
+                    "SELECT conversation_id, user_id, last_read_message_id, last_read_at \
+                     FROM conversation_reads WHERE conversation_id = $1 AND user_id = $2",
+                )
+                .bind(conversation_id)
+                .bind(user_id)
+                .fetch_one(&mut *transaction)
+                .await?,
+                false,
+            )
+        };
+        let recipient_ids = if changed {
+            member_ids(&mut transaction, conversation_id).await?
+        } else {
+            Vec::new()
+        };
+        transaction.commit().await?;
+        Ok(ReadUpdate {
+            receipt: receipt.into(),
+            recipient_ids,
+            changed,
         })
     }
 

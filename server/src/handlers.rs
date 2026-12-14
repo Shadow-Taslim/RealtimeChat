@@ -5,7 +5,7 @@ use axum::{
     http::StatusCode,
     Extension, Json,
 };
-use chat_shared::ConversationMessage;
+use chat_shared::{ConversationMessage, ReadReceipt};
 use validator::Validate;
 
 use crate::{
@@ -14,8 +14,8 @@ use crate::{
     models::{
         AddConversationMembersRequest, AuthResponse, ConversationResponse,
         CreateDirectConversationRequest, CreateGroupConversationRequest, HealthResponse,
-        LoginRequest, MessageHistoryQuery, MessageHistoryResponse, PaginatedResponse,
-        PaginationQuery, PublicUserResponse, RegisterRequest, SearchUsersQuery,
+        LoginRequest, MarkReadRequest, MessageHistoryQuery, MessageHistoryResponse,
+        PaginatedResponse, PaginationQuery, PublicUserResponse, RegisterRequest, SearchUsersQuery,
         UpdateMessageRequest, UpdateProfileRequest, UserResponse,
     },
     services,
@@ -61,7 +61,6 @@ pub async fn logout(
 
 pub async fn user_profile(
     State(state): State<Arc<AppState>>,
-    Extension(context): Extension<AuthContext>,
     Path(user_id): Path<uuid::Uuid>,
 ) -> Result<Json<PublicUserResponse>, AppError> {
     services::public_user(&state, user_id).await.map(Json)
@@ -82,7 +81,6 @@ pub async fn update_profile(
 
 pub async fn search_users(
     State(state): State<Arc<AppState>>,
-    Extension(context): Extension<AuthContext>,
     Query(query): Query<SearchUsersQuery>,
 ) -> Result<Json<PaginatedResponse<PublicUserResponse>>, AppError> {
     let query = query.normalized();
@@ -179,6 +177,18 @@ pub async fn delete_message(
 ) -> Result<StatusCode, AppError> {
     services::delete_message(&state, context.user.id, conversation_id, message_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn mark_read(
+    State(state): State<Arc<AppState>>,
+    Extension(context): Extension<AuthContext>,
+    Path(conversation_id): Path<uuid::Uuid>,
+    payload: Result<Json<MarkReadRequest>, JsonRejection>,
+) -> Result<Json<ReadReceipt>, AppError> {
+    let Json(request) = payload.map_err(|_| AppError::InvalidJson)?;
+    services::mark_read(&state, context.user.id, conversation_id, request.message_id)
+        .await
+        .map(|update| Json(update.receipt))
 }
 
 pub async fn add_conversation_members(

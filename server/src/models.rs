@@ -1,4 +1,4 @@
-use chat_shared::ConversationMessage;
+use chat_shared::{ConversationMessage, ReadReceipt};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -323,6 +323,30 @@ impl UpdateMessageRequest {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct MarkReadRequest {
+    pub message_id: Uuid,
+}
+
+#[derive(Clone, FromRow)]
+pub(crate) struct ReadReceiptRecord {
+    pub conversation_id: Uuid,
+    pub user_id: Uuid,
+    pub last_read_message_id: Uuid,
+    pub last_read_at: DateTime<Utc>,
+}
+
+impl From<ReadReceiptRecord> for ReadReceipt {
+    fn from(record: ReadReceiptRecord) -> Self {
+        Self {
+            conversation_id: record.conversation_id,
+            reader_id: record.user_id,
+            last_read_message_id: record.last_read_message_id,
+            last_read_at: record.last_read_at,
+        }
+    }
+}
+
 #[derive(Clone, FromRow)]
 pub(crate) struct MessageRecord {
     pub id: Uuid,
@@ -436,12 +460,16 @@ pub struct ConversationResponse {
     pub name: Option<String>,
     pub created_at: DateTime<Utc>,
     pub members: Vec<ConversationMemberResponse>,
+    pub last_message: Option<ConversationMessage>,
+    pub unread_count: u64,
 }
 
 impl ConversationRecord {
     pub(crate) fn into_response(
         self,
         members: Vec<ConversationMemberRecord>,
+        last_message: Option<ConversationMessage>,
+        unread_count: u64,
     ) -> ConversationResponse {
         ConversationResponse {
             id: self.id,
@@ -449,6 +477,8 @@ impl ConversationRecord {
             name: self.name,
             created_at: self.created_at,
             members: members.into_iter().map(Into::into).collect(),
+            last_message,
+            unread_count,
         }
     }
 }

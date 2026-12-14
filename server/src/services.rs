@@ -1,3 +1,4 @@
+use chat_shared::ServerEvent;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -14,7 +15,7 @@ use crate::{
     },
     repositories::{
         ConversationRepository, DeletedMessage, MessageMutation, MessageRepository,
-        PersistedMessage, SessionRepository, UserRepository,
+        PersistedMessage, ReadUpdate, SessionRepository, UserRepository,
     },
     state::AppState,
 };
@@ -247,9 +248,21 @@ pub async fn edit_message(
     message_id: Uuid,
     request: UpdateMessageRequest,
 ) -> Result<MessageMutation, AppError> {
-    MessageRepository::new(state.database())
+    let mutation = MessageRepository::new(state.database())
         .edit_for_author(actor_id, conversation_id, message_id, &request.content)
-        .await
+        .await?;
+    if mutation.changed {
+        state
+            .connections()
+            .broadcast(
+                &mutation.recipient_ids,
+                ServerEvent::MessageUpdated {
+                    message: mutation.message.clone(),
+                },
+            )
+            .await;
+    }
+    Ok(mutation)
 }
 
 pub async fn delete_message(
@@ -258,7 +271,42 @@ pub async fn delete_message(
     conversation_id: Uuid,
     message_id: Uuid,
 ) -> Result<DeletedMessage, AppError> {
-    MessageRepository::new(state.database())
+    let deleted = MessageRepository::new(state.database())
         .delete_for_author(actor_id, conversation_id, message_id)
-        .await
+        .await?;
+    state
+        .connections()
+        .broadcast(
+            &deleted.recipient_ids,
+            ServerEvent::MessageDeleted {
+                conversation_id: deleted.conversation_id,
+                message_id: deleted.message_id,
+                deleted_at: deleted.deleted_at,
+            },
+        )
+        .await;
+    Ok(deleted)
+}
+
+pub async fn mark_read(
+    state: &AppState,
+    user_id: Uuid,
+    conversation_id: Uuid,
+    message_id: Uuid,
+) -> Result<ReadUpdate, AppError> {
+    let update = MessageRepository::new(state.database())
+        .mark_read(user_id, conversation_id, message_id)
+        .await?;
+    if update.changed {
+        state
+            .connections()
+            .broadcast(
+                &update.recipient_ids,
+                ServerEvent::MessageRead {
+                    receipt: update.receipt.clone(),
+                },
+            )
+            .await;
+    }
+    Ok(update)
 }

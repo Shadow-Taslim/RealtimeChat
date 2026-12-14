@@ -45,6 +45,10 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             patch(handlers::edit_message).delete(handlers::delete_message),
         )
         .route(
+            "/api/conversations/{conversation_id}/read",
+            post(handlers::mark_read),
+        )
+        .route(
             "/api/conversations/{conversation_id}/members",
             post(handlers::add_conversation_members),
         )

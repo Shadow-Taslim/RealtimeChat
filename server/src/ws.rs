@@ -219,6 +219,27 @@ async fn handle_text_event(
 
     match event {
         ClientEvent::Ping { nonce } => send_event(out_tx, ServerEvent::Pong { nonce }).await,
+        ClientEvent::MessageRead {
+            conversation_id,
+            message_id,
+        } => match services::mark_read(state, user_id, conversation_id, message_id).await {
+            Ok(update) => {
+                if update.changed {
+                    // The service already broadcast the advanced receipt, including to this socket.
+                    true
+                } else {
+                    // Idempotent retries still receive the current position on the requesting socket.
+                    send_event(
+                        out_tx,
+                        ServerEvent::MessageRead {
+                            receipt: update.receipt,
+                        },
+                    )
+                    .await
+                }
+            }
+            Err(error) => send_event(out_tx, message_error(error, None)).await,
+        },
         ClientEvent::MessageSend {
             conversation_id,
             client_id,
@@ -262,7 +283,7 @@ async fn handle_text_event(
                     }
                     true
                 }
-                Err(error) => send_event(out_tx, message_error(error, client_id)).await,
+                Err(error) => send_event(out_tx, message_error(error, Some(client_id))).await,
             }
         }
     }
@@ -272,18 +293,24 @@ async fn send_event(out_tx: &mpsc::Sender<OutboundFrame>, event: ServerEvent) ->
     out_tx.send(OutboundFrame::Event(event)).await.is_ok()
 }
 
-fn message_error(error: AppError, client_id: Uuid) -> ServerEvent {
+fn message_error(error: AppError, client_id: Option<Uuid>) -> ServerEvent {
     match error {
         AppError::ConversationNotFound => ServerEvent::error(
             "conversation_not_found",
             "Conversation not found",
-            Some(client_id),
+            client_id,
             false,
         ),
+        AppError::MessageNotFound => {
+            ServerEvent::error("message_not_found", "Message not found", client_id, false)
+        }
+        AppError::Forbidden => {
+            ServerEvent::error("forbidden", "Operation is not authorized", client_id, false)
+        }
         AppError::MessageConflict => ServerEvent::error(
             "message_conflict",
             "The client message ID was already used for different content",
-            Some(client_id),
+            client_id,
             false,
         ),
         AppError::Database(error) => {
@@ -291,7 +318,7 @@ fn message_error(error: AppError, client_id: Uuid) -> ServerEvent {
             ServerEvent::error(
                 "database_unavailable",
                 "Message could not be persisted; retry with the same client ID",
-                Some(client_id),
+                client_id,
                 true,
             )
         }
@@ -300,7 +327,7 @@ fn message_error(error: AppError, client_id: Uuid) -> ServerEvent {
             ServerEvent::error(
                 "internal_error",
                 "Message could not be processed",
-                Some(client_id),
+                client_id,
                 true,
             )
         }

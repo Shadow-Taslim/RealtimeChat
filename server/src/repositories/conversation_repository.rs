@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::{
     database::Database,
     error::AppError,
-    models::{ConversationMemberRecord, ConversationRecord, ConversationResponse},
+    models::{ConversationMemberRecord, ConversationRecord, ConversationResponse, MessageRecord},
 };
 
 #[derive(Clone)]
@@ -137,7 +137,7 @@ impl ConversationRepository {
         .bind(offset)
         .fetch_all(&self.pool)
         .await?;
-        let responses = self.load_responses(conversations).await?;
+        let responses = self.load_responses(user_id, conversations).await?;
         Ok((responses, total.max(0) as u64))
     }
 
@@ -157,7 +157,7 @@ impl ConversationRepository {
         .fetch_optional(&self.pool)
         .await?
         .ok_or(AppError::ConversationNotFound)?;
-        let mut responses = self.load_responses(vec![conversation]).await?;
+        let mut responses = self.load_responses(user_id, vec![conversation]).await?;
         responses.pop().ok_or(AppError::ConversationNotFound)
     }
 
@@ -234,27 +234,61 @@ impl ConversationRepository {
 
     async fn load_responses(
         &self,
+        user_id: Uuid,
         conversations: Vec<ConversationRecord>,
     ) -> Result<Vec<ConversationResponse>, AppError> {
+        if conversations.is_empty() {
+            return Ok(Vec::new());
+        }
         let conversation_ids = conversations
             .iter()
             .map(|conversation| conversation.id)
             .collect::<Vec<_>>();
-        let members = if conversation_ids.is_empty() {
-            Vec::new()
-        } else {
-            sqlx::query_as::<_, ConversationMemberRecord>(
-                "SELECT cm.conversation_id, u.id AS user_id, u.username, \
-                        u.created_at AS user_created_at, cm.role, cm.joined_at \
-                 FROM conversation_members AS cm \
-                 INNER JOIN users AS u ON u.id = cm.user_id \
-                 WHERE cm.conversation_id = ANY($1) \
-                 ORDER BY cm.joined_at, u.username, u.id",
-            )
-            .bind(&conversation_ids)
-            .fetch_all(&self.pool)
-            .await?
-        };
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *transaction)
+            .await?;
+        let members = sqlx::query_as::<_, ConversationMemberRecord>(
+            "SELECT cm.conversation_id, u.id AS user_id, u.username, \
+                    u.created_at AS user_created_at, cm.role, cm.joined_at \
+             FROM conversation_members AS cm \
+             INNER JOIN users AS u ON u.id = cm.user_id \
+             WHERE cm.conversation_id = ANY($1) \
+             ORDER BY cm.joined_at, u.username, u.id",
+        )
+        .bind(&conversation_ids)
+        .fetch_all(&mut *transaction)
+        .await?;
+        let previews = sqlx::query_as::<_, MessageRecord>(
+            "SELECT DISTINCT ON (m.conversation_id) \
+                    m.id, m.sequence, m.conversation_id, m.sender_id, \
+                    u.username AS sender_username, m.client_id, m.content, m.created_at, \
+                    m.edited_at, m.deleted_at \
+             FROM messages AS m INNER JOIN users AS u ON u.id = m.sender_id \
+             WHERE m.conversation_id = ANY($1) AND m.deleted_at IS NULL \
+             ORDER BY m.conversation_id, m.sequence DESC",
+        )
+        .bind(&conversation_ids)
+        .fetch_all(&mut *transaction)
+        .await?;
+        let unread = sqlx::query_as::<_, (Uuid, i64)>(
+            "SELECT cm.conversation_id, COUNT(m.id) AS unread_count \
+             FROM conversation_members AS cm \
+             INNER JOIN messages AS m \
+               ON m.conversation_id = cm.conversation_id \
+              AND m.sender_id <> cm.user_id AND m.deleted_at IS NULL \
+             LEFT JOIN conversation_reads AS cr \
+               ON cr.conversation_id = cm.conversation_id AND cr.user_id = cm.user_id \
+             LEFT JOIN messages AS last_read ON last_read.id = cr.last_read_message_id \
+             WHERE cm.conversation_id = ANY($1) AND cm.user_id = $2 \
+               AND (cr.last_read_message_id IS NULL OR m.sequence > last_read.sequence) \
+             GROUP BY cm.conversation_id",
+        )
+        .bind(&conversation_ids)
+        .bind(user_id)
+        .fetch_all(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
 
         let mut members_by_conversation: HashMap<Uuid, Vec<ConversationMemberRecord>> =
             HashMap::new();
@@ -264,13 +298,26 @@ impl ConversationRepository {
                 .or_default()
                 .push(member);
         }
+        let mut previews_by_conversation: HashMap<Uuid, MessageRecord> = previews
+            .into_iter()
+            .map(|message| (message.conversation_id, message))
+            .collect();
+        let unread_by_conversation: HashMap<Uuid, i64> = unread.into_iter().collect();
         Ok(conversations
             .into_iter()
             .map(|conversation| {
                 let members = members_by_conversation
                     .remove(&conversation.id)
                     .unwrap_or_default();
-                conversation.into_response(members)
+                let preview = previews_by_conversation
+                    .remove(&conversation.id)
+                    .map(Into::into);
+                let unread_count = unread_by_conversation
+                    .get(&conversation.id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                conversation.into_response(members, preview, unread_count)
             })
             .collect())
     }
