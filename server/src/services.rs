@@ -8,12 +8,13 @@ use crate::{
     models::{
         AddConversationMembersRequest, AuthResponse, ConversationResponse,
         CreateGroupConversationRequest, DirectConversationResult, HealthResponse, LoginRequest,
-        PaginatedResponse, PaginationQuery, PublicUserResponse, RegisterRequest, SearchUsersQuery,
+        MessageHistoryQuery, MessageHistoryResponse, PaginatedResponse, PaginationQuery,
+        PublicUserResponse, RegisterRequest, SearchUsersQuery, UpdateMessageRequest,
         UpdateProfileRequest, UserResponse,
     },
     repositories::{
-        ConversationRepository, MessageRepository, PersistedMessage, SessionRepository,
-        UserRepository,
+        ConversationRepository, DeletedMessage, MessageMutation, MessageRepository,
+        PersistedMessage, SessionRepository, UserRepository,
     },
     state::AppState,
 };
@@ -220,5 +221,44 @@ pub async fn send_message(
 ) -> Result<PersistedMessage, AppError> {
     MessageRepository::new(state.database())
         .persist_for_member(sender_id, conversation_id, client_id, content)
+        .await
+}
+
+pub async fn message_history(
+    state: &AppState,
+    user_id: Uuid,
+    conversation_id: Uuid,
+    query: MessageHistoryQuery,
+) -> Result<MessageHistoryResponse, AppError> {
+    MessageRepository::new(state.database())
+        .history_for_member(
+            user_id,
+            conversation_id,
+            query.limit,
+            query.before.as_deref(),
+        )
+        .await
+}
+
+pub async fn edit_message(
+    state: &AppState,
+    actor_id: Uuid,
+    conversation_id: Uuid,
+    message_id: Uuid,
+    request: UpdateMessageRequest,
+) -> Result<MessageMutation, AppError> {
+    MessageRepository::new(state.database())
+        .edit_for_author(actor_id, conversation_id, message_id, &request.content)
+        .await
+}
+
+pub async fn delete_message(
+    state: &AppState,
+    actor_id: Uuid,
+    conversation_id: Uuid,
+    message_id: Uuid,
+) -> Result<DeletedMessage, AppError> {
+    MessageRepository::new(state.database())
+        .delete_for_author(actor_id, conversation_id, message_id)
         .await
 }

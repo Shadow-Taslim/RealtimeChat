@@ -5,6 +5,7 @@ use axum::{
     http::StatusCode,
     Extension, Json,
 };
+use chat_shared::ConversationMessage;
 use validator::Validate;
 
 use crate::{
@@ -13,8 +14,9 @@ use crate::{
     models::{
         AddConversationMembersRequest, AuthResponse, ConversationResponse,
         CreateDirectConversationRequest, CreateGroupConversationRequest, HealthResponse,
-        LoginRequest, PaginatedResponse, PaginationQuery, PublicUserResponse, RegisterRequest,
-        SearchUsersQuery, UpdateProfileRequest, UserResponse,
+        LoginRequest, MessageHistoryQuery, MessageHistoryResponse, PaginatedResponse,
+        PaginationQuery, PublicUserResponse, RegisterRequest, SearchUsersQuery,
+        UpdateMessageRequest, UpdateProfileRequest, UserResponse,
     },
     services,
     state::AppState,
@@ -59,6 +61,7 @@ pub async fn logout(
 
 pub async fn user_profile(
     State(state): State<Arc<AppState>>,
+    Extension(context): Extension<AuthContext>,
     Path(user_id): Path<uuid::Uuid>,
 ) -> Result<Json<PublicUserResponse>, AppError> {
     services::public_user(&state, user_id).await.map(Json)
@@ -79,6 +82,7 @@ pub async fn update_profile(
 
 pub async fn search_users(
     State(state): State<Arc<AppState>>,
+    Extension(context): Extension<AuthContext>,
     Query(query): Query<SearchUsersQuery>,
 ) -> Result<Json<PaginatedResponse<PublicUserResponse>>, AppError> {
     let query = query.normalized();
@@ -134,6 +138,47 @@ pub async fn conversation_details(
     services::conversation_details(&state, context.user.id, conversation_id)
         .await
         .map(Json)
+}
+
+pub async fn message_history(
+    State(state): State<Arc<AppState>>,
+    Extension(context): Extension<AuthContext>,
+    Path(conversation_id): Path<uuid::Uuid>,
+    Query(query): Query<MessageHistoryQuery>,
+) -> Result<Json<MessageHistoryResponse>, AppError> {
+    query.validate()?;
+    services::message_history(&state, context.user.id, conversation_id, query)
+        .await
+        .map(Json)
+}
+
+pub async fn edit_message(
+    State(state): State<Arc<AppState>>,
+    Extension(context): Extension<AuthContext>,
+    Path((conversation_id, message_id)): Path<(uuid::Uuid, uuid::Uuid)>,
+    payload: Result<Json<UpdateMessageRequest>, JsonRejection>,
+) -> Result<Json<ConversationMessage>, AppError> {
+    let Json(request) = payload.map_err(|_| AppError::InvalidJson)?;
+    let request = request.normalized();
+    request.validate()?;
+    services::edit_message(
+        &state,
+        context.user.id,
+        conversation_id,
+        message_id,
+        request,
+    )
+    .await
+    .map(|mutation| Json(mutation.message))
+}
+
+pub async fn delete_message(
+    State(state): State<Arc<AppState>>,
+    Extension(context): Extension<AuthContext>,
+    Path((conversation_id, message_id)): Path<(uuid::Uuid, uuid::Uuid)>,
+) -> Result<StatusCode, AppError> {
+    services::delete_message(&state, context.user.id, conversation_id, message_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn add_conversation_members(
