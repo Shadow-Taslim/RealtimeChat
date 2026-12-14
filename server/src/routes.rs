@@ -37,6 +37,14 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             get(handlers::conversation_details),
         )
         .route(
+            "/api/conversations/{conversation_id}/messages",
+            get(handlers::message_history),
+        )
+        .route(
+            "/api/conversations/{conversation_id}/messages/{message_id}",
+            patch(handlers::edit_message).delete(handlers::delete_message),
+        )
+        .route(
             "/api/conversations/{conversation_id}/members",
             post(handlers::add_conversation_members),
         )

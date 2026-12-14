@@ -55,6 +55,10 @@ pub enum AppError {
     MembershipConflict,
     #[error("client message ID was already used for different content")]
     MessageConflict,
+    #[error("message not found")]
+    MessageNotFound,
+    #[error("invalid message history cursor")]
+    InvalidCursor,
     #[error("authentication rate limit exceeded")]
     RateLimited { retry_after: u64 },
     #[error("password processing failed")]
@@ -151,6 +155,16 @@ impl IntoResponse for AppError {
                 StatusCode::CONFLICT,
                 "message_conflict",
                 "The client message ID was already used for different content",
+            ),
+            Self::MessageNotFound => (
+                StatusCode::NOT_FOUND,
+                "message_not_found",
+                "Message not found",
+            ),
+            Self::InvalidCursor => (
+                StatusCode::BAD_REQUEST,
+                "invalid_cursor",
+                "The message history cursor is invalid",
             ),
             Self::RateLimited {
                 retry_after: seconds,
