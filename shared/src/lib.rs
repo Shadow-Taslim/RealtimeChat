@@ -93,6 +93,15 @@ pub struct ConversationMessage {
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
+/// A member's monotonic read position within one conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadReceipt {
+    pub conversation_id: Uuid,
+    pub reader_id: Uuid,
+    pub last_read_message_id: Uuid,
+    pub last_read_at: DateTime<Utc>,
+}
+
 /// Authenticated conversation events accepted by the Week 4 WebSocket endpoint.
 ///
 /// Clients must generate one UUID per logical send and retain it until `message.ack`.
@@ -106,6 +115,11 @@ pub enum ClientEvent {
         conversation_id: Uuid,
         client_id: Uuid,
         content: String,
+    },
+    #[serde(rename = "message.read")]
+    MessageRead {
+        conversation_id: Uuid,
+        message_id: Uuid,
     },
     #[serde(rename = "ping")]
     Ping { nonce: Option<String> },
@@ -127,6 +141,16 @@ pub enum ServerEvent {
     },
     #[serde(rename = "message.new")]
     MessageNew { message: ConversationMessage },
+    #[serde(rename = "message.updated")]
+    MessageUpdated { message: ConversationMessage },
+    #[serde(rename = "message.deleted")]
+    MessageDeleted {
+        conversation_id: Uuid,
+        message_id: Uuid,
+        deleted_at: DateTime<Utc>,
+    },
+    #[serde(rename = "message.read")]
+    MessageRead { receipt: ReadReceipt },
     #[serde(rename = "error")]
     Error {
         code: String,
@@ -232,7 +256,7 @@ pub fn normalize_room(raw: &str) -> Result<String, &'static str> {
     {
         return Err("Room name may only contain letters, numbers, '-' and '_'.");
     }
-    Ok(trimmed.to_string())
+    Ok(trimmed)
 }
 
 /// Trims and validates an outgoing chat message body.
