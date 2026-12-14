@@ -43,10 +43,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, user_id: Uuid) {
     let connection_id = Uuid::new_v4();
     let (ws_sender, mut ws_receiver) = socket.split();
     let (out_tx, out_rx) = mpsc::channel::<OutboundFrame>(OUTBOUND_CAPACITY);
-    let close_signal = state
+    let registration = state
         .connections()
         .register(user_id, connection_id, out_tx.clone())
         .await;
+    let close_signal = registration.close_signal;
 
     if out_tx
         .send(OutboundFrame::Event(ServerEvent::Ready {
@@ -56,8 +57,40 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, user_id: Uuid) {
         .await
         .is_err()
     {
-        state.connections().unregister(user_id, connection_id).await;
+        let last_for_user = state.connections().unregister(user_id, connection_id).await;
+        services::cleanup_connection(&state, user_id, connection_id, last_for_user).await;
         return;
+    }
+
+    match services::presence_snapshot(&state, user_id).await {
+        Ok(users) => {
+            if !send_event(&out_tx, ServerEvent::PresenceSnapshot { users }).await {
+                let last_for_user = state.connections().unregister(user_id, connection_id).await;
+                services::cleanup_connection(&state, user_id, connection_id, last_for_user).await;
+                return;
+            }
+        }
+        Err(error) => {
+            warn!(%error, "failed to build initial presence snapshot");
+            if !send_event(
+                &out_tx,
+                ServerEvent::error(
+                    "presence_unavailable",
+                    "Presence snapshot is temporarily unavailable",
+                    None,
+                    true,
+                ),
+            )
+            .await
+            {
+                let last_for_user = state.connections().unregister(user_id, connection_id).await;
+                services::cleanup_connection(&state, user_id, connection_id, last_for_user).await;
+                return;
+            }
+        }
+    }
+    if registration.first_connection {
+        services::announce_online(&state, user_id).await;
     }
 
     let mut writer_task = tokio::spawn(spawn_writer(ws_sender, out_rx));
@@ -105,7 +138,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, user_id: Uuid) {
 
                 match frame {
                     Message::Text(text) => {
-                        if !handle_text_event(&text, &state, user_id, &out_tx).await {
+                        if !handle_text_event(&text, &state, user_id, connection_id, &out_tx).await {
                             break;
                         }
                     }
@@ -136,7 +169,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, user_id: Uuid) {
         }
     }
 
-    state.connections().unregister(user_id, connection_id).await;
+    let last_for_user = state.connections().unregister(user_id, connection_id).await;
+    services::cleanup_connection(&state, user_id, connection_id, last_for_user).await;
     let _ = out_tx.try_send(OutboundFrame::Close);
     drop(out_tx);
 
@@ -179,6 +213,7 @@ async fn handle_text_event(
     text: &str,
     state: &Arc<AppState>,
     user_id: Uuid,
+    connection_id: Uuid,
     out_tx: &mpsc::Sender<OutboundFrame>,
 ) -> bool {
     let value = match serde_json::from_str::<serde_json::Value>(text) {
@@ -219,6 +254,18 @@ async fn handle_text_event(
 
     match event {
         ClientEvent::Ping { nonce } => send_event(out_tx, ServerEvent::Pong { nonce }).await,
+        ClientEvent::TypingStart { conversation_id } => {
+            match services::typing_start(state, user_id, connection_id, conversation_id).await {
+                Ok(()) => true,
+                Err(error) => send_event(out_tx, typing_error(error)).await,
+            }
+        }
+        ClientEvent::TypingStop { conversation_id } => {
+            match services::typing_stop(state, user_id, connection_id, conversation_id).await {
+                Ok(()) => true,
+                Err(error) => send_event(out_tx, typing_error(error)).await,
+            }
+        }
         ClientEvent::MessageRead {
             conversation_id,
             message_id,
@@ -271,15 +318,14 @@ async fn handle_text_event(
                         return false;
                     }
                     if persisted.created {
-                        state
-                            .connections()
-                            .broadcast(
-                                &persisted.recipient_ids,
-                                ServerEvent::MessageNew {
-                                    message: persisted.message,
-                                },
-                            )
-                            .await;
+                        services::broadcast(
+                            state,
+                            &persisted.recipient_ids,
+                            ServerEvent::MessageNew {
+                                message: persisted.message,
+                            },
+                        )
+                        .await;
                     }
                     true
                 }
@@ -328,6 +374,35 @@ fn message_error(error: AppError, client_id: Option<Uuid>) -> ServerEvent {
                 "internal_error",
                 "Message could not be processed",
                 client_id,
+                true,
+            )
+        }
+    }
+}
+
+fn typing_error(error: AppError) -> ServerEvent {
+    match error {
+        AppError::ConversationNotFound => ServerEvent::error(
+            "conversation_not_found",
+            "Conversation not found",
+            None,
+            false,
+        ),
+        AppError::Database(error) => {
+            warn!(%error, "typing membership lookup failed");
+            ServerEvent::error(
+                "database_unavailable",
+                "Typing status could not be updated; retry the event",
+                None,
+                true,
+            )
+        }
+        error => {
+            warn!(%error, "unexpected typing processing failure");
+            ServerEvent::error(
+                "internal_error",
+                "Typing status could not be processed",
+                None,
                 true,
             )
         }

@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -131,6 +132,51 @@ impl UserRepository {
             .fetch_one(&self.pool)
             .await?;
         Ok(count.max(0) as usize == user_ids.len())
+    }
+
+    /// Loads only the subject and users sharing at least one conversation with the subject.
+    pub(crate) async fn presence_for_user(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<(Uuid, DateTime<Utc>)>, AppError> {
+        Ok(sqlx::query_as::<_, (Uuid, DateTime<Utc>)>(
+            "SELECT u.id, u.last_seen_at FROM users AS u \
+             WHERE u.id = $1 OR EXISTS ( \
+                 SELECT 1 FROM conversation_members AS mine \
+                 INNER JOIN conversation_members AS shared \
+                   ON shared.conversation_id = mine.conversation_id \
+                  AND shared.user_id = u.id \
+                 WHERE mine.user_id = $1 \
+             ) ORDER BY u.id",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn last_seen_at(&self, user_id: Uuid) -> Result<DateTime<Utc>, AppError> {
+        Ok(
+            sqlx::query_scalar::<_, DateTime<Utc>>("SELECT last_seen_at FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Persists a disconnect time without allowing an older racing cleanup to move it backward.
+    pub(crate) async fn touch_last_seen(
+        &self,
+        user_id: Uuid,
+        seen_at: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>, AppError> {
+        Ok(sqlx::query_scalar::<_, DateTime<Utc>>(
+            "UPDATE users SET last_seen_at = GREATEST(last_seen_at, $2) \
+             WHERE id = $1 RETURNING last_seen_at",
+        )
+        .bind(user_id)
+        .bind(seen_at)
+        .fetch_one(&self.pool)
+        .await?)
     }
 }
 

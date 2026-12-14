@@ -161,6 +161,57 @@ impl ConversationRepository {
         responses.pop().ok_or(AppError::ConversationNotFound)
     }
 
+    /// Presence changes are visible to the subject and users sharing a conversation only.
+    pub(crate) async fn presence_recipients(&self, user_id: Uuid) -> Result<Vec<Uuid>, AppError> {
+        Ok(sqlx::query_scalar::<_, Uuid>(
+            "SELECT DISTINCT recipient_id FROM ( \
+                 SELECT $1::uuid AS recipient_id \
+                 UNION \
+                 SELECT shared.user_id FROM conversation_members AS mine \
+                 INNER JOIN conversation_members AS shared \
+                   ON shared.conversation_id = mine.conversation_id \
+                 WHERE mine.user_id = $1 \
+             ) AS recipients ORDER BY recipient_id",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Validates membership and returns all conversation members in one consistent query.
+    pub(crate) async fn typing_recipients(
+        &self,
+        conversation_id: Uuid,
+        actor_id: Uuid,
+    ) -> Result<Vec<Uuid>, AppError> {
+        let recipients = sqlx::query_scalar::<_, Uuid>(
+            "SELECT member.user_id FROM conversation_members AS member \
+             WHERE member.conversation_id = $1 AND EXISTS ( \
+                 SELECT 1 FROM conversation_members AS actor \
+                 WHERE actor.conversation_id = $1 AND actor.user_id = $2 \
+             ) ORDER BY member.user_id",
+        )
+        .bind(conversation_id)
+        .bind(actor_id)
+        .fetch_all(&self.pool)
+        .await?;
+        if recipients.is_empty() {
+            return Err(AppError::ConversationNotFound);
+        }
+        Ok(recipients)
+    }
+
+    /// Internal cleanup path for leases that were authorized before a membership changed.
+    pub(crate) async fn member_ids(&self, conversation_id: Uuid) -> Result<Vec<Uuid>, AppError> {
+        Ok(sqlx::query_scalar::<_, Uuid>(
+            "SELECT user_id FROM conversation_members \
+             WHERE conversation_id = $1 ORDER BY user_id",
+        )
+        .bind(conversation_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub(crate) async fn add_members(
         &self,
         conversation_id: Uuid,

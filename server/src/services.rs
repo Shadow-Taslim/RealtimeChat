@@ -1,9 +1,14 @@
-use chat_shared::ServerEvent;
+use std::collections::VecDeque;
+
+use chat_shared::{PresenceState, ServerEvent};
 use chrono::{DateTime, Utc};
+use tokio::time::Instant;
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
     auth::{password, token},
+    connection_manager::Disconnection,
     database::Database,
     error::AppError,
     models::{
@@ -18,6 +23,7 @@ use crate::{
         PersistedMessage, ReadUpdate, SessionRepository, UserRepository,
     },
     state::AppState,
+    typing_manager::{TypingStop, TYPING_TTL},
 };
 
 pub async fn health(database: &Database) -> Result<HealthResponse, AppError> {
@@ -252,15 +258,14 @@ pub async fn edit_message(
         .edit_for_author(actor_id, conversation_id, message_id, &request.content)
         .await?;
     if mutation.changed {
-        state
-            .connections()
-            .broadcast(
-                &mutation.recipient_ids,
-                ServerEvent::MessageUpdated {
-                    message: mutation.message.clone(),
-                },
-            )
-            .await;
+        broadcast(
+            state,
+            &mutation.recipient_ids,
+            ServerEvent::MessageUpdated {
+                message: mutation.message.clone(),
+            },
+        )
+        .await;
     }
     Ok(mutation)
 }
@@ -274,17 +279,16 @@ pub async fn delete_message(
     let deleted = MessageRepository::new(state.database())
         .delete_for_author(actor_id, conversation_id, message_id)
         .await?;
-    state
-        .connections()
-        .broadcast(
-            &deleted.recipient_ids,
-            ServerEvent::MessageDeleted {
-                conversation_id: deleted.conversation_id,
-                message_id: deleted.message_id,
-                deleted_at: deleted.deleted_at,
-            },
-        )
-        .await;
+    broadcast(
+        state,
+        &deleted.recipient_ids,
+        ServerEvent::MessageDeleted {
+            conversation_id: deleted.conversation_id,
+            message_id: deleted.message_id,
+            deleted_at: deleted.deleted_at,
+        },
+    )
+    .await;
     Ok(deleted)
 }
 
@@ -298,15 +302,226 @@ pub async fn mark_read(
         .mark_read(user_id, conversation_id, message_id)
         .await?;
     if update.changed {
-        state
-            .connections()
-            .broadcast(
-                &update.recipient_ids,
-                ServerEvent::MessageRead {
-                    receipt: update.receipt.clone(),
+        broadcast(
+            state,
+            &update.recipient_ids,
+            ServerEvent::MessageRead {
+                receipt: update.receipt.clone(),
+            },
+        )
+        .await;
+    }
+    Ok(update)
+}
+
+/// Builds an authorized snapshot. Offline rows reveal only durable last-seen metadata.
+pub(crate) async fn presence_snapshot(
+    state: &AppState,
+    user_id: Uuid,
+) -> Result<Vec<PresenceState>, AppError> {
+    let users = UserRepository::new(state.database())
+        .presence_for_user(user_id)
+        .await?;
+    let mut snapshot = Vec::with_capacity(users.len());
+    for (contact_id, last_seen_at) in users {
+        snapshot.push(PresenceState {
+            user_id: contact_id,
+            online: state.connections().is_online(contact_id).await,
+            last_seen_at,
+        });
+    }
+    Ok(snapshot)
+}
+
+/// Announces a first-device connection, unless that device disappeared during database work.
+pub(crate) async fn announce_online(state: &AppState, user_id: Uuid) {
+    let result = async {
+        let recipients = ConversationRepository::new(state.database())
+            .presence_recipients(user_id)
+            .await?;
+        let last_seen_at = UserRepository::new(state.database())
+            .last_seen_at(user_id)
+            .await?;
+        Ok::<_, AppError>((recipients, last_seen_at))
+    }
+    .await;
+    match result {
+        Ok((recipients, last_seen_at)) if state.connections().is_online(user_id).await => {
+            broadcast(
+                state,
+                &recipients,
+                ServerEvent::PresenceChanged {
+                    presence: PresenceState {
+                        user_id,
+                        online: true,
+                        last_seen_at,
+                    },
                 },
             )
             .await;
+        }
+        Ok(_) => {}
+        Err(error) => warn!(%error, "failed to announce online presence"),
     }
-    Ok(update)
+}
+
+pub(crate) async fn typing_start(
+    state: &AppState,
+    user_id: Uuid,
+    connection_id: Uuid,
+    conversation_id: Uuid,
+) -> Result<(), AppError> {
+    let recipients = ConversationRepository::new(state.database())
+        .typing_recipients(conversation_id, user_id)
+        .await?;
+    let now = Instant::now();
+    state
+        .typing()
+        .start(conversation_id, user_id, connection_id, now)
+        .await;
+    let expires_at = Utc::now() + chrono::Duration::seconds(TYPING_TTL.as_secs() as i64);
+    broadcast(
+        state,
+        &recipients,
+        ServerEvent::TypingStart {
+            conversation_id,
+            user_id,
+            expires_at,
+        },
+    )
+    .await;
+    Ok(())
+}
+
+pub(crate) async fn typing_stop(
+    state: &AppState,
+    user_id: Uuid,
+    connection_id: Uuid,
+    conversation_id: Uuid,
+) -> Result<(), AppError> {
+    // Authorization is checked even for an idempotent stop to avoid conversation disclosure.
+    ConversationRepository::new(state.database())
+        .typing_recipients(conversation_id, user_id)
+        .await?;
+    let stops = state
+        .typing()
+        .stop(conversation_id, user_id, connection_id, Instant::now())
+        .await;
+    let mut events = VecDeque::new();
+    queue_typing_stops(state, stops, &mut events).await;
+    process_realtime(state, events, VecDeque::new()).await;
+    Ok(())
+}
+
+/// Runs from the application-scoped sweeper and never writes typing data to PostgreSQL.
+pub(crate) async fn expire_typing(state: &AppState, now: Instant) {
+    let stops = state.typing().expire(now).await;
+    let mut events = VecDeque::new();
+    queue_typing_stops(state, stops, &mut events).await;
+    process_realtime(state, events, VecDeque::new()).await;
+}
+
+/// All socket removal paths converge here so typing and presence cannot be skipped.
+pub(crate) async fn cleanup_connection(
+    state: &AppState,
+    user_id: Uuid,
+    connection_id: Uuid,
+    last_for_user: bool,
+) {
+    process_realtime(
+        state,
+        VecDeque::new(),
+        VecDeque::from([Disconnection {
+            user_id,
+            connection_id,
+            last_for_user,
+        }]),
+    )
+    .await;
+}
+
+/// Nonblocking fan-out plus iterative cleanup of any sockets evicted by that fan-out.
+pub(crate) async fn broadcast(state: &AppState, recipient_ids: &[Uuid], event: ServerEvent) {
+    process_realtime(
+        state,
+        VecDeque::from([(recipient_ids.to_vec(), event)]),
+        VecDeque::new(),
+    )
+    .await;
+}
+
+async fn process_realtime(
+    state: &AppState,
+    mut events: VecDeque<(Vec<Uuid>, ServerEvent)>,
+    mut disconnections: VecDeque<Disconnection>,
+) {
+    loop {
+        if let Some(disconnection) = disconnections.pop_front() {
+            let stops = state
+                .typing()
+                .remove_connection(disconnection.connection_id, Instant::now())
+                .await;
+            queue_typing_stops(state, stops, &mut events).await;
+
+            if disconnection.last_for_user {
+                let result = async {
+                    let last_seen_at = UserRepository::new(state.database())
+                        .touch_last_seen(disconnection.user_id, Utc::now())
+                        .await?;
+                    let recipients = ConversationRepository::new(state.database())
+                        .presence_recipients(disconnection.user_id)
+                        .await?;
+                    Ok::<_, AppError>((recipients, last_seen_at))
+                }
+                .await;
+                match result {
+                    Ok((recipients, last_seen_at)) => {
+                        // A replacement device may have registered while last-seen was persisted.
+                        if !state.connections().is_online(disconnection.user_id).await {
+                            events.push_back((
+                                recipients,
+                                ServerEvent::PresenceChanged {
+                                    presence: PresenceState {
+                                        user_id: disconnection.user_id,
+                                        online: false,
+                                        last_seen_at,
+                                    },
+                                },
+                            ));
+                        }
+                    }
+                    Err(error) => warn!(%error, "failed to persist offline presence"),
+                }
+            }
+            continue;
+        }
+
+        let Some((recipients, event)) = events.pop_front() else {
+            break;
+        };
+        let evicted = state.connections().broadcast(&recipients, event).await;
+        disconnections.extend(evicted);
+    }
+}
+
+async fn queue_typing_stops(
+    state: &AppState,
+    stops: Vec<TypingStop>,
+    events: &mut VecDeque<(Vec<Uuid>, ServerEvent)>,
+) {
+    for stop in stops {
+        match ConversationRepository::new(state.database())
+            .member_ids(stop.conversation_id)
+            .await
+        {
+            Ok(recipients) => events.push_back((
+                recipients,
+                ServerEvent::TypingStop {
+                    conversation_id: stop.conversation_id,
+                    user_id: stop.user_id,
+                },
+            )),
+            Err(error) => warn!(%error, "failed to load typing cleanup recipients"),
+        }
+    }
 }

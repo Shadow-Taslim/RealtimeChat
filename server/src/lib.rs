@@ -9,6 +9,7 @@ pub mod repositories;
 pub mod routes;
 pub mod services;
 pub mod state;
+pub(crate) mod typing_manager;
 pub mod ws;
 
 use std::{path::PathBuf, sync::Arc};
@@ -23,6 +24,7 @@ use tower_http::{
 
 /// Builds the Axum router with health, authenticated APIs/WebSocket, and optional SPA assets.
 pub fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
+    state.start_typing_expiry_worker();
     let mut router = Router::new()
         .merge(routes::router(state.clone()))
         .with_state(state);
