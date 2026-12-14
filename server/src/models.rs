@@ -1,3 +1,4 @@
+use chat_shared::ConversationMessage;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -265,6 +266,90 @@ impl<T> PaginatedResponse<T> {
             per_page: pagination.per_page,
             total,
             total_pages,
+        }
+    }
+}
+
+fn default_history_limit() -> u64 {
+    50
+}
+
+#[derive(Debug, Deserialize, Validate)]
+pub struct MessageHistoryQuery {
+    #[serde(default = "default_history_limit")]
+    #[validate(range(min = 1, max = 100))]
+    pub limit: u64,
+    pub before: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageCursor {
+    pub sequence: i64,
+}
+
+impl MessageCursor {
+    pub fn parse(raw: &str) -> Result<Self, crate::error::AppError> {
+        let sequence = raw
+            .parse::<i64>()
+            .ok()
+            .filter(|sequence| *sequence > 0)
+            .ok_or(crate::error::AppError::InvalidCursor)?;
+        Ok(Self { sequence })
+    }
+
+    pub fn encode(sequence: i64) -> String {
+        sequence.to_string()
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct MessageHistoryResponse {
+    /// Items are chronological within each page; `before` pages move toward older messages.
+    pub items: Vec<ConversationMessage>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Deserialize, Validate)]
+pub struct UpdateMessageRequest {
+    #[validate(length(min = 1, max = 2000))]
+    pub content: String,
+}
+
+impl UpdateMessageRequest {
+    pub fn normalized(mut self) -> Self {
+        self.content = self.content.trim().to_owned();
+        self
+    }
+}
+
+#[derive(Clone, FromRow)]
+pub(crate) struct MessageRecord {
+    pub id: Uuid,
+    pub sequence: i64,
+    pub conversation_id: Uuid,
+    pub sender_id: Uuid,
+    pub sender_username: String,
+    pub client_id: Uuid,
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+    pub edited_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<DateTime<Utc>>,
+}
+
+impl From<MessageRecord> for ConversationMessage {
+    fn from(record: MessageRecord) -> Self {
+        Self {
+            id: record.id,
+            sequence: record.sequence,
+            conversation_id: record.conversation_id,
+            sender_id: record.sender_id,
+            sender_username: record.sender_username,
+            client_id: record.client_id,
+            content: record.content,
+            created_at: record.created_at,
+            edited_at: record.edited_at,
+            deleted_at: record.deleted_at,
         }
     }
 }

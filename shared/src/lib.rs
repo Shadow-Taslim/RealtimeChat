@@ -82,12 +82,15 @@ pub enum ServerMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationMessage {
     pub id: Uuid,
+    pub sequence: i64,
     pub conversation_id: Uuid,
     pub sender_id: Uuid,
     pub sender_username: String,
     pub client_id: Uuid,
     pub content: String,
     pub created_at: DateTime<Utc>,
+    pub edited_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<DateTime<Utc>>,
 }
 
 /// Authenticated conversation events accepted by the Week 4 WebSocket endpoint.
@@ -229,7 +232,7 @@ pub fn normalize_room(raw: &str) -> Result<String, &'static str> {
     {
         return Err("Room name may only contain letters, numbers, '-' and '_'.");
     }
-    Ok(trimmed)
+    Ok(trimmed.to_string())
 }
 
 /// Trims and validates an outgoing chat message body.
@@ -295,12 +298,15 @@ mod tests {
             client_id,
             message: ConversationMessage {
                 id: Uuid::new_v4(),
+                sequence: 1,
                 conversation_id,
                 sender_id: Uuid::new_v4(),
                 sender_username: "ferris".to_string(),
                 client_id,
                 content: "hello".to_string(),
                 created_at: Utc::now(),
+                edited_at: None,
+                deleted_at: None,
             },
         };
         let json = serde_json::to_value(&ack).expect("serialize message.ack");
