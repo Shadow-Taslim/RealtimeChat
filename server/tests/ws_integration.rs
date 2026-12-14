@@ -10,7 +10,8 @@ use chat_server::{
     services,
     state::AppState,
 };
-use chat_shared::{ClientEvent, ServerEvent};
+use chat_shared::{ClientEvent, PresenceState, ServerEvent};
+use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use sqlx::{postgres::PgPoolOptions, PgPool};
@@ -109,6 +110,12 @@ async fn direct_conversation(state: &AppState, first: Uuid, second: Uuid) -> Uui
 }
 
 async fn connect(url: &str, token: &str) -> TestSocket {
+    let (mut socket, _) = connect_with_snapshot(url, token).await;
+    drain_presence_changes(&mut socket).await;
+    socket
+}
+
+async fn connect_with_snapshot(url: &str, token: &str) -> (TestSocket, Vec<PresenceState>) {
     let mut request = url.into_client_request().expect("WebSocket request");
     request.headers_mut().insert(
         AUTHORIZATION,
@@ -118,9 +125,13 @@ async fn connect(url: &str, token: &str) -> TestSocket {
         .await
         .expect("authenticated WebSocket");
     assert_eq!(response.status(), 101);
+    assert!(matches!(
+        receive_event(&mut socket).await,
+        ServerEvent::Ready { .. }
+    ));
     match receive_event(&mut socket).await {
-        ServerEvent::Ready { .. } => socket,
-        other => panic!("expected ready event, got {other:?}"),
+        ServerEvent::PresenceSnapshot { users } => (socket, users),
+        other => panic!("expected presence snapshot, got {other:?}"),
     }
 }
 
@@ -129,9 +140,39 @@ async fn connect_with_query_token(url: &str, token: &str) -> TestSocket {
         .await
         .expect("query-authenticated WebSocket");
     assert_eq!(response.status(), 101);
-    match receive_event(&mut socket).await {
-        ServerEvent::Ready { .. } => socket,
-        other => panic!("expected ready event, got {other:?}"),
+    assert!(matches!(
+        receive_event(&mut socket).await,
+        ServerEvent::Ready { .. }
+    ));
+    assert!(matches!(
+        receive_event(&mut socket).await,
+        ServerEvent::PresenceSnapshot { .. }
+    ));
+    drain_presence_changes(&mut socket).await;
+    socket
+}
+
+async fn drain_presence_changes(socket: &mut TestSocket) {
+    loop {
+        let Ok(result) = timeout(Duration::from_millis(75), socket.next()).await else {
+            break;
+        };
+        match result
+            .expect("presence drain stream ended")
+            .expect("read presence drain")
+        {
+            WsMessage::Text(text) => {
+                let event: ServerEvent =
+                    serde_json::from_str(text.as_str()).expect("deserialize presence drain");
+                assert!(
+                    matches!(event, ServerEvent::PresenceChanged { .. }),
+                    "unexpected event during presence drain: {event:?}"
+                );
+            }
+            WsMessage::Ping(_) | WsMessage::Pong(_) => {}
+            WsMessage::Close(_) => panic!("WebSocket closed during presence drain"),
+            _ => {}
+        }
     }
 }
 
@@ -144,7 +185,11 @@ async fn send_event(socket: &mut TestSocket, event: ClientEvent) {
 }
 
 async fn receive_event(socket: &mut TestSocket) -> ServerEvent {
-    timeout(Duration::from_secs(5), async {
+    receive_event_with_timeout(socket, Duration::from_secs(5)).await
+}
+
+async fn receive_event_with_timeout(socket: &mut TestSocket, wait: Duration) -> ServerEvent {
+    timeout(wait, async {
         while let Some(frame) = socket.next().await {
             match frame.expect("read WebSocket frame") {
                 WsMessage::Text(text) => {
@@ -200,6 +245,9 @@ async fn members_exchange_persistent_messages_and_nonmembers_are_isolated() {
     let mut alice_socket = connect(&context.url, &alice.token).await;
     let mut bob_socket = connect(&context.url, &bob.token).await;
     let mut carol_socket = connect(&context.url, &carol.token).await;
+    drain_presence_changes(&mut alice_socket).await;
+    drain_presence_changes(&mut bob_socket).await;
+    drain_presence_changes(&mut carol_socket).await;
 
     let alice_client_id = Uuid::new_v4();
     let alice_send = ClientEvent::MessageSend {
@@ -420,6 +468,9 @@ async fn edits_deletions_and_read_receipts_are_member_scoped_realtime_events() {
     let mut alice_socket = connect(&context.url, &alice.token).await;
     let mut bob_socket = connect(&context.url, &bob.token).await;
     let mut carol_socket = connect(&context.url, &carol.token).await;
+    drain_presence_changes(&mut alice_socket).await;
+    drain_presence_changes(&mut bob_socket).await;
+    drain_presence_changes(&mut carol_socket).await;
 
     let client_id = Uuid::new_v4();
     send_event(
@@ -575,4 +626,351 @@ async fn edits_deletions_and_read_receipts_are_member_scoped_realtime_events() {
     );
     expect_no_event(&mut alice_socket).await;
     expect_no_event(&mut bob_socket).await;
+}
+
+#[tokio::test]
+async fn presence_is_private_multi_device_reconnect_safe_and_persists_last_seen() {
+    let Some(context) = setup().await else {
+        return;
+    };
+    let alice = create_user(&context.state).await;
+    let bob = create_user(&context.state).await;
+    let carol = create_user(&context.state).await;
+    direct_conversation(&context.state, alice.id, bob.id).await;
+
+    let (mut carol_socket, carol_snapshot) =
+        connect_with_snapshot(&context.url, &carol.token).await;
+    assert_eq!(carol_snapshot.len(), 1);
+    assert_eq!(carol_snapshot[0].user_id, carol.id);
+    assert!(carol_snapshot[0].online);
+    drain_presence_changes(&mut carol_socket).await;
+
+    let (mut alice_socket, alice_snapshot) =
+        connect_with_snapshot(&context.url, &alice.token).await;
+    assert_eq!(alice_snapshot.len(), 2);
+    assert!(alice_snapshot
+        .iter()
+        .all(|presence| { presence.user_id == alice.id || presence.user_id == bob.id }));
+    assert!(
+        alice_snapshot
+            .iter()
+            .find(|presence| presence.user_id == alice.id)
+            .expect("Alice in snapshot")
+            .online
+    );
+    assert!(
+        !alice_snapshot
+            .iter()
+            .find(|presence| presence.user_id == bob.id)
+            .expect("Bob in snapshot")
+            .online
+    );
+    match receive_event(&mut alice_socket).await {
+        ServerEvent::PresenceChanged { presence } => {
+            assert_eq!(presence.user_id, alice.id);
+            assert!(presence.online);
+        }
+        other => panic!("expected Alice online transition, got {other:?}"),
+    }
+
+    let (mut bob_socket, bob_snapshot) = connect_with_snapshot(&context.url, &bob.token).await;
+    assert_eq!(bob_snapshot.len(), 2);
+    assert!(bob_snapshot.iter().all(|presence| presence.online));
+    for (socket, expected_user) in [(&mut bob_socket, bob.id), (&mut alice_socket, bob.id)] {
+        match receive_event(socket).await {
+            ServerEvent::PresenceChanged { presence } => {
+                assert_eq!(presence.user_id, expected_user);
+                assert!(presence.online);
+            }
+            other => panic!("expected Bob online transition, got {other:?}"),
+        }
+    }
+    expect_no_event(&mut carol_socket).await;
+
+    // A second device does not produce another online transition.
+    let (mut bob_second_device, second_snapshot) =
+        connect_with_snapshot(&context.url, &bob.token).await;
+    assert_eq!(second_snapshot.len(), 2);
+    assert!(second_snapshot.iter().all(|presence| presence.online));
+    expect_no_event(&mut alice_socket).await;
+    expect_no_event(&mut bob_second_device).await;
+    assert_eq!(context.state.active_connection_count(bob.id).await, 2);
+
+    // Replacing one device while another remains connected must not emit a false offline event.
+    drop(bob_socket);
+    expect_no_event(&mut alice_socket).await;
+    assert_eq!(context.state.active_connection_count(bob.id).await, 1);
+
+    let last_seen_before =
+        sqlx::query_scalar::<_, DateTime<Utc>>("SELECT last_seen_at FROM users WHERE id = $1")
+            .bind(bob.id)
+            .fetch_one(&context.pool)
+            .await
+            .expect("load last-seen before disconnect");
+    drop(bob_second_device);
+    let first_offline = match receive_event(&mut alice_socket).await {
+        ServerEvent::PresenceChanged { presence } => {
+            assert_eq!(presence.user_id, bob.id);
+            assert!(!presence.online);
+            assert!(presence.last_seen_at >= last_seen_before);
+            presence.last_seen_at
+        }
+        other => panic!("expected final-device offline transition, got {other:?}"),
+    };
+    let stored_last_seen =
+        sqlx::query_scalar::<_, DateTime<Utc>>("SELECT last_seen_at FROM users WHERE id = $1")
+            .bind(bob.id)
+            .fetch_one(&context.pool)
+            .await
+            .expect("load durable last-seen");
+    assert_eq!(stored_last_seen, first_offline);
+    expect_no_event(&mut carol_socket).await;
+
+    // A later reconnect announces online and the next offline transition remains monotonic.
+    let (mut bob_reconnected, reconnect_snapshot) =
+        connect_with_snapshot(&context.url, &bob.token).await;
+    assert!(reconnect_snapshot.iter().all(|presence| presence.online));
+    for socket in [&mut bob_reconnected, &mut alice_socket] {
+        match receive_event(socket).await {
+            ServerEvent::PresenceChanged { presence } => {
+                assert_eq!(presence.user_id, bob.id);
+                assert!(presence.online);
+                assert_eq!(presence.last_seen_at, first_offline);
+            }
+            other => panic!("expected reconnect online transition, got {other:?}"),
+        }
+    }
+    drop(bob_reconnected);
+    match receive_event(&mut alice_socket).await {
+        ServerEvent::PresenceChanged { presence } => {
+            assert_eq!(presence.user_id, bob.id);
+            assert!(!presence.online);
+            assert!(presence.last_seen_at >= first_offline);
+        }
+        other => panic!("expected monotonic second offline transition, got {other:?}"),
+    }
+    expect_no_event(&mut carol_socket).await;
+}
+
+#[tokio::test]
+async fn typing_is_authorized_refreshed_expired_and_never_persisted() {
+    let Some(context) = setup().await else {
+        return;
+    };
+    let alice = create_user(&context.state).await;
+    let bob = create_user(&context.state).await;
+    let carol = create_user(&context.state).await;
+    let conversation_id = direct_conversation(&context.state, alice.id, bob.id).await;
+    let mut alice_socket = connect(&context.url, &alice.token).await;
+    let mut bob_socket = connect(&context.url, &bob.token).await;
+    let mut carol_socket = connect(&context.url, &carol.token).await;
+    drain_presence_changes(&mut alice_socket).await;
+    drain_presence_changes(&mut bob_socket).await;
+    drain_presence_changes(&mut carol_socket).await;
+
+    send_event(
+        &mut alice_socket,
+        ClientEvent::TypingStart { conversation_id },
+    )
+    .await;
+    let mut first_expiry = None;
+    for socket in [&mut alice_socket, &mut bob_socket] {
+        match receive_event(socket).await {
+            ServerEvent::TypingStart {
+                conversation_id: event_conversation,
+                user_id,
+                expires_at,
+            } => {
+                assert_eq!(event_conversation, conversation_id);
+                assert_eq!(user_id, alice.id);
+                assert!(expires_at > Utc::now());
+                first_expiry = Some(expires_at);
+            }
+            other => panic!("expected typing.start, got {other:?}"),
+        }
+    }
+    expect_no_event(&mut carol_socket).await;
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send_event(
+        &mut alice_socket,
+        ClientEvent::TypingStart { conversation_id },
+    )
+    .await;
+    for socket in [&mut alice_socket, &mut bob_socket] {
+        match receive_event(socket).await {
+            ServerEvent::TypingStart { expires_at, .. } => {
+                assert!(expires_at > first_expiry.expect("first typing expiry"));
+            }
+            other => panic!("expected refreshed typing.start, got {other:?}"),
+        }
+    }
+
+    send_event(
+        &mut alice_socket,
+        ClientEvent::TypingStop { conversation_id },
+    )
+    .await;
+    for socket in [&mut alice_socket, &mut bob_socket] {
+        match receive_event(socket).await {
+            ServerEvent::TypingStop {
+                conversation_id: event_conversation,
+                user_id,
+            } => {
+                assert_eq!(event_conversation, conversation_id);
+                assert_eq!(user_id, alice.id);
+            }
+            other => panic!("expected typing.stop, got {other:?}"),
+        }
+    }
+
+    send_event(
+        &mut carol_socket,
+        ClientEvent::TypingStart { conversation_id },
+    )
+    .await;
+    assert_error(
+        receive_event(&mut carol_socket).await,
+        "conversation_not_found",
+    );
+    send_event(
+        &mut carol_socket,
+        ClientEvent::TypingStop { conversation_id },
+    )
+    .await;
+    assert_error(
+        receive_event(&mut carol_socket).await,
+        "conversation_not_found",
+    );
+    expect_no_event(&mut alice_socket).await;
+    expect_no_event(&mut bob_socket).await;
+
+    // Automatic expiry emits a stop without another client event or any durable message row.
+    send_event(
+        &mut alice_socket,
+        ClientEvent::TypingStart { conversation_id },
+    )
+    .await;
+    for socket in [&mut alice_socket, &mut bob_socket] {
+        assert!(matches!(
+            receive_event(socket).await,
+            ServerEvent::TypingStart { .. }
+        ));
+    }
+    for socket in [&mut alice_socket, &mut bob_socket] {
+        match receive_event_with_timeout(socket, Duration::from_secs(8)).await {
+            ServerEvent::TypingStop {
+                conversation_id: event_conversation,
+                user_id,
+            } => {
+                assert_eq!(event_conversation, conversation_id);
+                assert_eq!(user_id, alice.id);
+            }
+            other => panic!("expected automatic typing.stop, got {other:?}"),
+        }
+    }
+    expect_no_event(&mut carol_socket).await;
+    let message_count =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_one(&context.pool)
+            .await
+            .expect("count durable messages after typing");
+    assert_eq!(message_count, 0);
+}
+
+#[tokio::test]
+async fn typing_waits_for_other_devices_and_stops_on_disconnect() {
+    let Some(context) = setup().await else {
+        return;
+    };
+    let alice = create_user(&context.state).await;
+    let bob = create_user(&context.state).await;
+    let conversation_id = direct_conversation(&context.state, alice.id, bob.id).await;
+    let mut alice_first = connect(&context.url, &alice.token).await;
+    let mut alice_second = connect(&context.url, &alice.token).await;
+    let mut bob_socket = connect(&context.url, &bob.token).await;
+    drain_presence_changes(&mut alice_first).await;
+    drain_presence_changes(&mut alice_second).await;
+    drain_presence_changes(&mut bob_socket).await;
+
+    send_event(
+        &mut alice_first,
+        ClientEvent::TypingStart { conversation_id },
+    )
+    .await;
+    assert!(matches!(
+        receive_event(&mut bob_socket).await,
+        ServerEvent::TypingStart { .. }
+    ));
+    send_event(
+        &mut alice_second,
+        ClientEvent::TypingStart { conversation_id },
+    )
+    .await;
+    assert!(matches!(
+        receive_event(&mut bob_socket).await,
+        ServerEvent::TypingStart { .. }
+    ));
+
+    send_event(
+        &mut alice_first,
+        ClientEvent::TypingStop { conversation_id },
+    )
+    .await;
+    expect_no_event(&mut bob_socket).await;
+    send_event(
+        &mut alice_second,
+        ClientEvent::TypingStop { conversation_id },
+    )
+    .await;
+    assert!(matches!(
+        receive_event(&mut bob_socket).await,
+        ServerEvent::TypingStop { .. }
+    ));
+
+    send_event(
+        &mut alice_second,
+        ClientEvent::TypingStart { conversation_id },
+    )
+    .await;
+    assert!(matches!(
+        receive_event(&mut bob_socket).await,
+        ServerEvent::TypingStart { .. }
+    ));
+    drop(alice_second);
+    match receive_event(&mut bob_socket).await {
+        ServerEvent::TypingStop {
+            conversation_id: event_conversation,
+            user_id,
+        } => {
+            assert_eq!(event_conversation, conversation_id);
+            assert_eq!(user_id, alice.id);
+        }
+        other => panic!("expected disconnect typing.stop, got {other:?}"),
+    }
+    // Alice's first device remains online, so disconnecting the second emits no offline event.
+    expect_no_event(&mut bob_socket).await;
+
+    send_event(
+        &mut alice_first,
+        ClientEvent::TypingStart { conversation_id },
+    )
+    .await;
+    assert!(matches!(
+        receive_event(&mut bob_socket).await,
+        ServerEvent::TypingStart { .. }
+    ));
+    drop(alice_first);
+    assert!(matches!(
+        receive_event(&mut bob_socket).await,
+        ServerEvent::TypingStop { .. }
+    ));
+    match receive_event(&mut bob_socket).await {
+        ServerEvent::PresenceChanged { presence } => {
+            assert_eq!(presence.user_id, alice.id);
+            assert!(!presence.online);
+        }
+        other => panic!("expected final-device offline after typing.stop, got {other:?}"),
+    }
 }
