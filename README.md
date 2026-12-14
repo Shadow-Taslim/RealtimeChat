@@ -8,6 +8,9 @@ A full-stack, real-time direct and group chat application built in Rust. The **P
 - PostgreSQL-backed durable messages with membership-checked inserts.
 - Idempotent `message.send` retries using per-user client UUIDs and `message.ack` responses.
 - Membership-scoped `message.new` fan-out to every active socket belonging to conversation members.
+- Sequence-cursor message history with stable ordering and chronological response pages.
+- Author-only editing and soft-deletion tombstones with member-scoped real-time events.
+- Monotonic read receipts over HTTP and WebSocket, per-conversation unread counts, and last-message previews.
 - Bounded per-connection queues, stale/backlogged connection eviction, and ping/pong heartbeats.
 - Shared type-safe events and reconnect/deduplication state in `chat-shared`.
 - Validated environment configuration and structured tracing.
@@ -43,7 +46,7 @@ PostgreSQL is the source of truth for messages; active in-memory connections are
 │   │   ├── connection_manager.rs # User-scoped bounded socket fan-out
 │   │   ├── database.rs          # PostgreSQL pool, pings, migrations, shutdown
 │   │   ├── error.rs             # Startup and sanitized HTTP error handling
-│   │   ├── handlers.rs          # Health, auth, user, and conversation handlers
+│   │   ├── handlers.rs          # Health, auth, user, conversation, and message handlers
 │   │   ├── models.rs            # Validated requests and safe response models
 │   │   ├── routes.rs            # Public and protected route composition
 │   │   ├── services.rs          # Authentication, profile, conversation, and message logic
@@ -51,7 +54,7 @@ PostgreSQL is the source of truth for messages; active in-memory connections are
 │   │   ├── ws.rs                # Authenticated protocol, heartbeat, and error handling
 │   │   ├── lib.rs               # Router assembly and middleware
 │   │   └── main.rs              # Async startup and resource lifecycle
-│   └── tests/                   # Auth, conversation, health, and WebSocket tests
+│   └── tests/                   # Auth, conversation, message, health, and WebSocket tests
 └── client/                      # Leptos CSR browser client
     ├── Trunk.toml               # Development server and backend proxies
     ├── index.html
@@ -116,9 +119,13 @@ The server listens on `http://127.0.0.1:3000` by default and exposes:
 - `POST /api/conversations/direct` — creates or retrieves a direct conversation.
 - `POST /api/conversations/group` — creates a group conversation.
 - `GET /api/conversations` — lists only the authenticated user's conversations.
-- `GET /api/conversations/{id}` — returns conversation details and public members.
+- `GET /api/conversations/{id}` — returns conversation details, public members, preview, and unread count.
 - `POST /api/conversations/{id}/members` — adds group members as the owner.
 - `DELETE /api/conversations/{id}/members/{user_id}` — removes a group member as the owner.
+- `GET /api/conversations/{id}/messages` — returns member-only cursor-paginated history.
+- `PATCH /api/conversations/{id}/messages/{message_id}` — edits the caller's own message.
+- `DELETE /api/conversations/{id}/messages/{message_id}` — soft-deletes the caller's own message.
+- `POST /api/conversations/{id}/read` — advances the caller's read position.
 
 ```bash
 curl http://127.0.0.1:3000/health
@@ -210,7 +217,69 @@ Create a group with:
 
 The creator automatically becomes the `owner`; supplied users become `member`s. `member_ids` may be empty, may contain at most 50 distinct users, must not contain the creator, and must reference existing accounts. Only the owner can add or remove members. Add one or more members with `{ "member_ids": ["<uuid>"] }`. Duplicate or unknown users are rejected, and multi-user changes are transactional so a failed batch adds nobody. The owner cannot be removed through the member-removal endpoint. Direct conversations cannot be modified through group membership endpoints.
 
-Conversation details include `id`, `kind`, `name`, `created_at`, and `members` (each with a public `user`, `role`, and `joined_at`). Missing conversations and conversations the caller does not belong to both return `404 conversation_not_found`; authenticated non-owners receive `403 forbidden` for group management. Conversation lists include only memberships belonging to the caller.
+Conversation details include `id`, `kind`, `name`, `created_at`, and `members` (each with a public `user`, `role`, and `joined_at`). Every conversation response also includes `last_message`, containing the latest nondeleted message or `null`, and `unread_count`. Unread counts include only nondeleted messages sent by other members whose global sequence is after the caller's read position. The caller's own messages never contribute. Members, previews, and unread counts are loaded from one read-only repeatable-read snapshot. Missing conversations and conversations the caller does not belong to both return `404 conversation_not_found`; authenticated non-owners receive `403 forbidden` for group management. Conversation lists include only memberships belonging to the caller.
+
+## Message History, Editing, and Read Receipts
+
+All message endpoints require `Authorization: Bearer <jwt>`. Only current conversation members can retrieve history or mark messages read. Only the original author can edit or delete a live message; being a group owner grants no special moderation rights. Message IDs, global sequences, sender IDs, and creation timestamps are preserved by mutations.
+
+### Cursor-paginated history
+
+`GET /api/conversations/{id}/messages?limit=50&before=<sequence>` returns up to 50 messages by default. `limit` must be 1–100. Omit `before` for the newest page; pass the returned `next_cursor` to retrieve the next older page. A cursor is the decimal global message sequence, not a timestamp. Invalid or nonpositive cursors return `400 invalid_cursor`.
+
+```json
+{
+  "items": [
+    {
+      "id": "<uuid>",
+      "sequence": 42,
+      "conversation_id": "<uuid>",
+      "sender_id": "<uuid>",
+      "sender_username": "ferris_1",
+      "client_id": "<uuid>",
+      "content": "Hello!",
+      "created_at": "<rfc3339-timestamp>",
+      "edited_at": null,
+      "deleted_at": null
+    }
+  ],
+  "next_cursor": "42",
+  "has_more": true
+}
+```
+
+Items are chronological (oldest to newest) within each page, while pages move backward through history. `next_cursor` is the oldest sequence in the returned page and is `null` when there are no further items. The server fetches one extra row to set `has_more`. Sequence-based keyset pagination avoids duplicates or skipped existing rows when newer messages arrive between page requests, even if timestamps are identical. Deleted tombstones remain in history so pagination and read markers stay stable.
+
+After reconnecting, request the newest history page and deduplicate by message ID before rendering; then follow `next_cursor` for older pages as needed. Real-time delivery is an optimization, not the source of truth.
+
+### Edit and soft-delete
+
+Edit with `PATCH /api/conversations/{id}/messages/{message_id}` and `{ "content": "Edited text" }`. Content is trimmed and must contain 1–2000 characters. A successful edit returns the complete updated message with `edited_at` set and broadcasts `message.updated`. Submitting unchanged content returns the current message without changing `edited_at` or broadcasting an event.
+
+`DELETE /api/conversations/{id}/messages/{message_id}` returns `204` and broadcasts `message.deleted`. Deletion is a tombstone policy: content is permanently replaced with an empty string and `deleted_at` is set, while ID, sequence, conversation, sender, client ID, and creation timestamp remain for ordering and receipt integrity. Deleted messages cannot be edited or deleted again and return `404 message_not_found`. They do not contribute to unread counts or last-message previews; the preview falls back to the latest remaining nondeleted message.
+
+A nonauthor member receives `403 forbidden` for edit/delete attempts. Missing messages and already deleted messages return `404 message_not_found`; nonmembers receive `404 conversation_not_found` so private conversation existence is not disclosed.
+
+### Read positions and unread counts
+
+Advance the HTTP read position with `POST /api/conversations/{id}/read`:
+
+```json
+{ "message_id": "<uuid>" }
+```
+
+The target message must belong to the named conversation. The response is the caller's current receipt:
+
+```json
+{
+  "conversation_id": "<uuid>",
+  "reader_id": "<uuid>",
+  "last_read_message_id": "<uuid>",
+  "last_read_at": "<rfc3339-timestamp>"
+}
+```
+
+A receipt covers every message up to the target's global sequence. Positions are monotonic: an older or repeated target returns the current receipt without moving it backward or changing `last_read_at`. Atomic conditional upserts make concurrent older/newer reads converge on the highest sequence. A message inserted after the read target remains unread even when timestamps overlap. Only an advanced position is broadcast to other member sockets; idempotent HTTP calls and repeated WebSocket events do not cause member-wide rebroadcasts.
 
 ## Environment Variables
 
@@ -242,7 +311,7 @@ cd client
 trunk serve --open
 ```
 
-Trunk serves the legacy room UI at `http://127.0.0.1:8080` and proxies `/ws` and `/health` to `127.0.0.1:3000`. Use an authenticated WebSocket client and the Week 4 protocol below to test durable conversation messaging until the browser UI is migrated.
+Trunk serves the legacy room UI at `http://127.0.0.1:8080` and proxies `/ws` and `/health` to `127.0.0.1:3000`. Use an authenticated WebSocket client and the conversation protocol below to test durable messaging, edits, deletion events, and read receipts until the browser UI is migrated.
 
 ## Single-Binary Production Build
 
@@ -266,7 +335,7 @@ cargo test --workspace
 cargo build --workspace
 ```
 
-Configuration and unauthenticated-upgrade tests do not need a running database. Health, authentication, conversation, and database-backed WebSocket tests run when `DATABASE_URL` or `TEST_DATABASE_URL` is set; otherwise they print a skip message. Use a disposable test database when setting `TEST_DATABASE_URL`. Authentication coverage includes registration, login, invalid credentials, duplicate identities, expired and invalid tokens, protected routes, logout revocation, password storage, validation, and rate limiting. Week 3 coverage includes public-field privacy, profile updates, search and conversation pagination, concurrent direct-chat deduplication, member-only visibility, owner/member authorization, unknown and duplicate users, transactional batch behavior, member removal, and schema indexes/foreign keys. Week 4 tests use real PostgreSQL and WebSocket connections to verify bidirectional delivery, durable rows, nonmember isolation, idempotent retries, client-ID conflicts, malformed/unknown events, application and protocol heartbeats, reconnect behavior, and stale-connection cleanup.
+Configuration and unauthenticated-upgrade tests do not need a running database. Health, authentication, conversation, message-history, and database-backed WebSocket tests run when `DATABASE_URL` or `TEST_DATABASE_URL` is set; otherwise they print a skip message. Use a disposable test database when setting `TEST_DATABASE_URL`. Authentication coverage includes registration, login, invalid credentials, duplicate identities, expired and invalid tokens, protected routes, logout revocation, password storage, validation, and rate limiting. Week 3 coverage includes public-field privacy, profile updates, search and conversation pagination, concurrent direct-chat deduplication, member-only visibility, owner/member authorization, unknown and duplicate users, transactional batch behavior, member removal, and schema indexes/foreign keys. Week 4 tests use real PostgreSQL and WebSocket connections to verify bidirectional delivery, durable rows, nonmember isolation, idempotent retries, client-ID conflicts, malformed/unknown events, application and protocol heartbeats, reconnect behavior, and stale-connection cleanup. Week 5 coverage includes deterministic keyset pages under identical timestamps and concurrent inserts, reconnect history, member/author authorization, tombstone integrity, monotonic concurrent reads, unread counts, previews, and member-scoped edit/delete/read events.
 
 ## Authenticated WebSocket Protocol (`chat-shared`)
 
@@ -293,6 +362,18 @@ Send one durable message with a fresh random `client_id` per logical message:
 
 Content is trimmed and must contain 1–2000 characters. The server checks conversation membership and inserts the row in one SQL operation. A unique `(sender_id, client_id)` constraint makes retries idempotent. Reusing the same client ID for different content or a different conversation returns `message_conflict`.
 
+Advance a read position without an HTTP request by sending:
+
+```json
+{
+  "type": "message.read",
+  "conversation_id": "<uuid>",
+  "message_id": "<uuid>"
+}
+```
+
+The same membership, same-conversation target, and monotonic sequence rules as the HTTP endpoint apply. An advanced position produces a member-scoped `message.read` event, including on the requesting socket. An older or repeated position returns the current `message.read` receipt only to that socket and is not rebroadcast.
+
 Application heartbeats use `{ "type": "ping", "nonce": "optional" }`. The server also emits WebSocket protocol pings every 30 seconds and closes connections with no inbound activity for 90 seconds. Malformed JSON, unknown events, invalid fields, and binary application frames receive errors without terminating an otherwise healthy connection.
 
 ### Server → Client
@@ -305,19 +386,65 @@ A successful first send returns `message.ack` to the sending socket and `message
   "client_id": "<uuid>",
   "message": {
     "id": "<uuid>",
+    "sequence": 42,
     "conversation_id": "<uuid>",
     "sender_id": "<uuid>",
     "sender_username": "ferris_1",
     "client_id": "<uuid>",
     "content": "Hello!",
-    "created_at": "<rfc3339-timestamp>"
+    "created_at": "<rfc3339-timestamp>",
+    "edited_at": null,
+    "deleted_at": null
   }
 }
 ```
 
 `message.new` contains the same `message` object. The sender also receives it, so clients should deduplicate by message `id`. A retry of an already persisted event returns the original `message.ack` without another database insert or `message.new` broadcast.
 
-Other events are `pong` and structured `error`. Errors contain `code`, a safe `message`, optional `client_id`, and `retryable`. Codes include `invalid_json`, `invalid_event`, `unsupported_frame`, `validation_failed`, `conversation_not_found`, `message_conflict`, `database_unavailable`, and `internal_error`. For nonmembers, `conversation_not_found` avoids revealing private conversation existence. Retryable persistence failures require the same `client_id` on retry.
+Successful author edits and deletions emit these events to active member sockets only:
+
+```json
+{
+  "type": "message.updated",
+  "message": {
+    "id": "<uuid>",
+    "sequence": 42,
+    "conversation_id": "<uuid>",
+    "sender_id": "<uuid>",
+    "sender_username": "ferris_1",
+    "client_id": "<uuid>",
+    "content": "Edited text",
+    "created_at": "<rfc3339-timestamp>",
+    "edited_at": "<rfc3339-timestamp>",
+    "deleted_at": null
+  }
+}
+```
+
+```json
+{
+  "type": "message.deleted",
+  "conversation_id": "<uuid>",
+  "message_id": "<uuid>",
+  "deleted_at": "<rfc3339-timestamp>"
+}
+```
+
+An advanced read position emits the following to active member sockets. For an idempotent repeated/older WebSocket request, only the requester receives it:
+
+```json
+{
+  "type": "message.read",
+  "receipt": {
+    "conversation_id": "<uuid>",
+    "reader_id": "<uuid>",
+    "last_read_message_id": "<uuid>",
+    "last_read_at": "<rfc3339-timestamp>"
+  }
+}
+```
+
+Other events are `pong` and structured `error`. Errors contain `code`, a safe `message`, optional `client_id`, and `retryable`. Codes include `invalid_json`, `invalid_event`, `unsupported_frame`, `validation_failed`, `conversation_not_found`, `message_not_found`, `message_conflict`, `forbidden`, `database_unavailable`, and `internal_error`. For nonmembers, `conversation_not_found` avoids revealing private conversation existence. Retryable persistence failures require the same `client_id` on retry.
 
 `ReconnectState` in `chat-shared` implements the client-side contract: `track_send` retains pending events, `pending_events` replays them after reconnect, `acknowledge` removes confirmed sends, and `should_deliver` suppresses duplicate message IDs. Delivery is an in-memory optimization only; fan-out occurs after PostgreSQL commits. Bounded queues disconnect stale or backlogged sockets, and no connection-manager lock is held across database operations or socket writes.
 

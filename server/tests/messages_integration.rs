@@ -16,7 +16,7 @@ use axum::{
 use chat_server::{
     build_router,
     database::Database,
-    models::{LoginRequest, RegisterRequest},
+    models::{LoginRequest, RegisterRequest, UpdateMessageRequest},
     services,
     state::AppState,
 };
@@ -164,6 +164,33 @@ async fn send(
         .message
 }
 
+async fn details(app: &TestApp, user: &TestUser, conversation_id: Uuid) -> TestResponse {
+    call(
+        app,
+        Method::GET,
+        &format!("/api/conversations/{conversation_id}"),
+        None,
+        Some(&user.token),
+    )
+    .await
+}
+
+async fn mark_read(
+    app: &TestApp,
+    user: &TestUser,
+    conversation_id: Uuid,
+    message_id: Uuid,
+) -> TestResponse {
+    call(
+        app,
+        Method::POST,
+        &format!("/api/conversations/{conversation_id}/read"),
+        Some(json!({"message_id": message_id})),
+        Some(&user.token),
+    )
+    .await
+}
+
 fn assert_same_timestamp(value: &Value, expected: chrono::DateTime<chrono::Utc>) {
     let actual = chrono::DateTime::parse_from_rfc3339(value.as_str().expect("timestamp"))
         .expect("RFC 3339 timestamp")
@@ -297,6 +324,141 @@ async fn history_is_member_only_keyset_paginated_and_reconnect_safe() {
             invalid.raw
         );
     }
+    app.pool.close().await;
+}
+
+#[tokio::test]
+async fn read_positions_unread_counts_and_previews_are_monotonic_and_consistent() {
+    let Some(app) = setup().await else { return };
+    let alice = create_user(&app).await;
+    let bob = create_user(&app).await;
+    let outsider = create_user(&app).await;
+    let conversation_id = direct_conversation(&app, alice.id, bob.id).await;
+
+    let empty = details(&app, &bob, conversation_id).await;
+    assert_eq!(empty.status, StatusCode::OK);
+    assert_eq!(empty.json["unread_count"], 0);
+    assert!(empty.json["last_message"].is_null());
+
+    let first = send(&app, alice.id, conversation_id, "first").await;
+    let second = send(&app, alice.id, conversation_id, "second").await;
+    let bob_message = send(&app, bob.id, conversation_id, "from bob").await;
+    let bob_view = details(&app, &bob, conversation_id).await;
+    assert_eq!(bob_view.json["unread_count"], 2);
+    assert_eq!(
+        bob_view.json["last_message"]["id"],
+        bob_message.id.to_string()
+    );
+    let alice_view = details(&app, &alice, conversation_id).await;
+    assert_eq!(
+        alice_view.json["unread_count"], 1,
+        "own messages are not unread"
+    );
+
+    let denied = mark_read(&app, &outsider, conversation_id, first.id).await;
+    assert_eq!(denied.status, StatusCode::NOT_FOUND);
+    let read_first = mark_read(&app, &bob, conversation_id, first.id).await;
+    assert_eq!(read_first.status, StatusCode::OK, "{}", read_first.raw);
+    assert_eq!(read_first.json["reader_id"], bob.id.to_string());
+    assert_eq!(
+        read_first.json["last_read_message_id"],
+        first.id.to_string()
+    );
+    assert_eq!(
+        details(&app, &bob, conversation_id).await.json["unread_count"],
+        1
+    );
+
+    let read_second = mark_read(&app, &bob, conversation_id, second.id).await;
+    assert_eq!(read_second.status, StatusCode::OK);
+    let regressed = mark_read(&app, &bob, conversation_id, first.id).await;
+    assert_eq!(regressed.status, StatusCode::OK);
+    assert_eq!(
+        regressed.json["last_read_message_id"],
+        second.id.to_string()
+    );
+    assert_eq!(
+        regressed.json["last_read_at"],
+        read_second.json["last_read_at"]
+    );
+    assert_eq!(
+        details(&app, &bob, conversation_id).await.json["unread_count"],
+        0
+    );
+    let alice_receipt = mark_read(&app, &alice, conversation_id, bob_message.id).await;
+    assert_eq!(alice_receipt.status, StatusCode::OK);
+    assert_eq!(
+        details(&app, &alice, conversation_id).await.json["unread_count"],
+        0
+    );
+
+    let fourth = send(&app, alice.id, conversation_id, "fourth").await;
+    let fifth = send(&app, alice.id, conversation_id, "fifth").await;
+    assert_eq!(
+        details(&app, &bob, conversation_id).await.json["unread_count"],
+        2
+    );
+    let (older, newer) = tokio::join!(
+        mark_read(&app, &bob, conversation_id, fourth.id),
+        mark_read(&app, &bob, conversation_id, fifth.id),
+    );
+    assert_eq!(older.status, StatusCode::OK, "{}", older.raw);
+    assert_eq!(newer.status, StatusCode::OK, "{}", newer.raw);
+    let stored_marker = sqlx::query_scalar::<_, Uuid>(
+        "SELECT last_read_message_id FROM conversation_reads \
+         WHERE conversation_id = $1 AND user_id = $2",
+    )
+    .bind(conversation_id)
+    .bind(bob.id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("load concurrent read marker");
+    assert_eq!(stored_marker, fifth.id);
+    assert_eq!(
+        details(&app, &bob, conversation_id).await.json["unread_count"],
+        0
+    );
+
+    // A message inserted concurrently after the target sequence remains unread.
+    let (read_target, sixth) = tokio::join!(
+        mark_read(&app, &bob, conversation_id, fifth.id),
+        send(&app, alice.id, conversation_id, "sixth"),
+    );
+    assert_eq!(read_target.status, StatusCode::OK);
+    assert!(sixth.sequence > fifth.sequence);
+    assert_eq!(
+        details(&app, &bob, conversation_id).await.json["unread_count"],
+        1
+    );
+
+    services::delete_message(&app.state, alice.id, conversation_id, sixth.id)
+        .await
+        .expect("delete latest message");
+    let after_delete = details(&app, &bob, conversation_id).await;
+    assert_eq!(after_delete.json["unread_count"], 0);
+    assert_eq!(
+        after_delete.json["last_message"]["id"],
+        fifth.id.to_string()
+    );
+    services::edit_message(
+        &app.state,
+        alice.id,
+        conversation_id,
+        fifth.id,
+        UpdateMessageRequest {
+            content: "edited preview".to_owned(),
+        },
+    )
+    .await
+    .expect("edit preview message");
+    let after_edit = details(&app, &bob, conversation_id).await;
+    assert_eq!(after_edit.json["last_message"]["content"], "edited preview");
+    assert!(after_edit.json["last_message"]["edited_at"].is_string());
+
+    let other_conversation = direct_conversation(&app, bob.id, outsider.id).await;
+    let other_message = send(&app, outsider.id, other_conversation, "private").await;
+    let wrong_conversation = mark_read(&app, &bob, conversation_id, other_message.id).await;
+    assert_eq!(wrong_conversation.status, StatusCode::NOT_FOUND);
     app.pool.close().await;
 }
 

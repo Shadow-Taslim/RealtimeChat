@@ -6,7 +6,7 @@ use axum::http::{header::AUTHORIZATION, HeaderValue};
 use chat_server::{
     build_router,
     database::Database,
-    models::{LoginRequest, RegisterRequest},
+    models::{LoginRequest, RegisterRequest, UpdateMessageRequest},
     services,
     state::AppState,
 };
@@ -406,4 +406,173 @@ async fn invalid_events_heartbeat_reconnect_and_disconnect_cleanup_are_safe() {
     })
     .await
     .expect("last stale connection was not removed");
+}
+
+#[tokio::test]
+async fn edits_deletions_and_read_receipts_are_member_scoped_realtime_events() {
+    let Some(context) = setup().await else {
+        return;
+    };
+    let alice = create_user(&context.state).await;
+    let bob = create_user(&context.state).await;
+    let carol = create_user(&context.state).await;
+    let conversation_id = direct_conversation(&context.state, alice.id, bob.id).await;
+    let mut alice_socket = connect(&context.url, &alice.token).await;
+    let mut bob_socket = connect(&context.url, &bob.token).await;
+    let mut carol_socket = connect(&context.url, &carol.token).await;
+
+    let client_id = Uuid::new_v4();
+    send_event(
+        &mut alice_socket,
+        ClientEvent::MessageSend {
+            conversation_id,
+            client_id,
+            content: "realtime original".to_owned(),
+        },
+    )
+    .await;
+    let message = match receive_event(&mut alice_socket).await {
+        ServerEvent::MessageAck { message, .. } => message,
+        other => panic!("expected send acknowledgement, got {other:?}"),
+    };
+    assert!(matches!(
+        receive_event(&mut alice_socket).await,
+        ServerEvent::MessageNew { .. }
+    ));
+    assert!(matches!(
+        receive_event(&mut bob_socket).await,
+        ServerEvent::MessageNew { .. }
+    ));
+
+    let mutation = services::edit_message(
+        &context.state,
+        alice.id,
+        conversation_id,
+        message.id,
+        UpdateMessageRequest {
+            content: "realtime edited".to_owned(),
+        },
+    )
+    .await
+    .expect("edit over application service");
+    assert!(mutation.changed);
+    for socket in [&mut alice_socket, &mut bob_socket] {
+        match receive_event(socket).await {
+            ServerEvent::MessageUpdated { message: updated } => {
+                assert_eq!(updated.id, message.id);
+                assert_eq!(updated.sequence, message.sequence);
+                assert_eq!(updated.content, "realtime edited");
+                assert!(updated.edited_at.is_some());
+            }
+            other => panic!("expected message.updated, got {other:?}"),
+        }
+    }
+    expect_no_event(&mut carol_socket).await;
+
+    let unchanged = services::edit_message(
+        &context.state,
+        alice.id,
+        conversation_id,
+        message.id,
+        UpdateMessageRequest {
+            content: "realtime edited".to_owned(),
+        },
+    )
+    .await
+    .expect("idempotent edit");
+    assert!(!unchanged.changed);
+    expect_no_event(&mut alice_socket).await;
+    expect_no_event(&mut bob_socket).await;
+
+    let deleted = services::delete_message(&context.state, alice.id, conversation_id, message.id)
+        .await
+        .expect("delete over application service");
+    for socket in [&mut alice_socket, &mut bob_socket] {
+        match receive_event(socket).await {
+            ServerEvent::MessageDeleted {
+                conversation_id: event_conversation,
+                message_id,
+                deleted_at,
+            } => {
+                assert_eq!(event_conversation, conversation_id);
+                assert_eq!(message_id, message.id);
+                assert_eq!(deleted_at, deleted.deleted_at);
+            }
+            other => panic!("expected message.deleted, got {other:?}"),
+        }
+    }
+    expect_no_event(&mut carol_socket).await;
+
+    let second_client_id = Uuid::new_v4();
+    send_event(
+        &mut alice_socket,
+        ClientEvent::MessageSend {
+            conversation_id,
+            client_id: second_client_id,
+            content: "read me".to_owned(),
+        },
+    )
+    .await;
+    let second = match receive_event(&mut alice_socket).await {
+        ServerEvent::MessageAck { message, .. } => message,
+        other => panic!("expected second acknowledgement, got {other:?}"),
+    };
+    assert!(matches!(
+        receive_event(&mut alice_socket).await,
+        ServerEvent::MessageNew { .. }
+    ));
+    assert!(matches!(
+        receive_event(&mut bob_socket).await,
+        ServerEvent::MessageNew { .. }
+    ));
+
+    send_event(
+        &mut bob_socket,
+        ClientEvent::MessageRead {
+            conversation_id,
+            message_id: second.id,
+        },
+    )
+    .await;
+    for socket in [&mut alice_socket, &mut bob_socket] {
+        match receive_event(socket).await {
+            ServerEvent::MessageRead { receipt } => {
+                assert_eq!(receipt.conversation_id, conversation_id);
+                assert_eq!(receipt.reader_id, bob.id);
+                assert_eq!(receipt.last_read_message_id, second.id);
+            }
+            other => panic!("expected message.read, got {other:?}"),
+        }
+    }
+    expect_no_event(&mut carol_socket).await;
+
+    // A repeated receipt is acknowledged only on the requester and is not rebroadcast.
+    send_event(
+        &mut bob_socket,
+        ClientEvent::MessageRead {
+            conversation_id,
+            message_id: second.id,
+        },
+    )
+    .await;
+    assert!(matches!(
+        receive_event(&mut bob_socket).await,
+        ServerEvent::MessageRead { .. }
+    ));
+    expect_no_event(&mut alice_socket).await;
+
+    send_event(
+        &mut carol_socket,
+        ClientEvent::MessageRead {
+            conversation_id,
+            message_id: second.id,
+        },
+    )
+    .await;
+    assert_error(
+        receive_event(&mut carol_socket).await,
+        "conversation_not_found",
+    );
+    expect_no_event(&mut alice_socket).await;
+    expect_no_event(&mut bob_socket).await;
 }
