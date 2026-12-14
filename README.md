@@ -11,6 +11,8 @@ A full-stack, real-time direct and group chat application built in Rust. The **P
 - Sequence-cursor message history with stable ordering and chronological response pages.
 - Author-only editing and soft-deletion tombstones with member-scoped real-time events.
 - Monotonic read receipts over HTTP and WebSocket, per-conversation unread counts, and last-message previews.
+- Multi-device online/offline presence with private snapshots and durable, monotonic last-seen timestamps.
+- Authorized per-device typing indicators with refresh, automatic expiry, and disconnect cleanup.
 - Bounded per-connection queues, stale/backlogged connection eviction, and ping/pong heartbeats.
 - Shared type-safe events and reconnect/deduplication state in `chat-shared`.
 - Validated environment configuration and structured tracing.
@@ -26,7 +28,7 @@ A full-stack, real-time direct and group chat application built in Rust. The **P
 - Paginated, membership-scoped conversation lists and public-only member details.
 - Conversation foreign keys, role constraints, uniqueness rules, and lookup indexes.
 
-PostgreSQL is the source of truth for messages; active in-memory connections are used only for delivery. The legacy Leptos room UI and its old protocol types remain in the workspace, but the browser UI has not yet been migrated to the authenticated conversation endpoint.
+PostgreSQL is the source of truth for durable data, including messages and last-seen timestamps. Active connections, online status, and typing leases are transient in-memory state. The legacy Leptos room UI and its old protocol types remain in the workspace, but the browser UI has not yet been migrated to the authenticated conversation endpoint.
 
 ## Workspace Architecture
 
@@ -49,8 +51,9 @@ PostgreSQL is the source of truth for messages; active in-memory connections are
 │   │   ├── handlers.rs          # Health, auth, user, conversation, and message handlers
 │   │   ├── models.rs            # Validated requests and safe response models
 │   │   ├── routes.rs            # Public and protected route composition
-│   │   ├── services.rs          # Authentication, profile, conversation, and message logic
-│   │   ├── state.rs             # Shared database, auth, and connection-manager state
+│   │   ├── services.rs          # Application logic and realtime fan-out/cleanup
+│   │   ├── state.rs             # Shared persistence and transient realtime state
+│   │   ├── typing_manager.rs    # Expiring per-device typing leases
 │   │   ├── ws.rs                # Authenticated protocol, heartbeat, and error handling
 │   │   ├── lib.rs               # Router assembly and middleware
 │   │   └── main.rs              # Async startup and resource lifecycle
@@ -281,6 +284,20 @@ The target message must belong to the named conversation. The response is the ca
 
 A receipt covers every message up to the target's global sequence. Positions are monotonic: an older or repeated target returns the current receipt without moving it backward or changing `last_read_at`. Atomic conditional upserts make concurrent older/newer reads converge on the highest sequence. A message inserted after the read target remains unread even when timestamps overlap. Only an advanced position is broadcast to other member sockets; idempotent HTTP calls and repeated WebSocket events do not cause member-wide rebroadcasts.
 
+## Presence and Typing Indicators
+
+A user is online while at least one authenticated WebSocket connection is active. Connection registration and removal are atomic per user: only the first device emits an online transition, and only the final device emits an offline transition. Closing one device never marks a multi-device user offline. A replacement connection that registers during asynchronous disconnect cleanup also suppresses a stale offline notification.
+
+Every connection receives `ready`, followed by a `presence.snapshot` containing the authenticated user and only users who share at least one conversation with them. Subsequent `presence.changed` events use the same audience: the subject and members of shared conversations. Users outside those conversations receive neither the snapshot entries nor private activity notifications.
+
+`last_seen_at` is durable PostgreSQL metadata updated when the final connection disappears. Updates use `GREATEST(last_seen_at, disconnect_time)`, so racing cleanup cannot move the timestamp backward. Online status and typing state are not stored in PostgreSQL. A reconnect snapshot therefore combines current in-memory online status with durable last-seen timestamps.
+
+Typing is authorized per conversation and tracked as a separate in-memory lease for each `(conversation_id, user_id, connection_id)`. `typing.start` creates or refreshes a six-second lease and broadcasts the new `expires_at`; clients should send another start before that deadline while the user is still typing. `typing.stop`, automatic expiry, disconnect, heartbeat timeout, and backlogged-socket eviction all clear leases. A user-level stop is emitted only when no other device for that user remains typing in the conversation. Typing creates no message rows, typing tables, or other permanent records and is never replayed after reconnect.
+
+The existing protocol heartbeat sends a WebSocket ping every 30 seconds and closes a connection after 90 seconds without inbound activity. Normal disconnects, heartbeat timeouts, and bounded-queue eviction converge on the same typing and presence cleanup pipeline. Database calls and socket writes remain outside connection-manager and typing-manager locks.
+
+The registries are deliberately local to one application state. Horizontal scaling can replace local fan-out with a shared broker and local presence/typing maps with distributed leases while preserving the public event protocol; cross-instance fan-out is not included in this stage.
+
 ## Environment Variables
 
 | Variable | Default | Description |
@@ -311,7 +328,7 @@ cd client
 trunk serve --open
 ```
 
-Trunk serves the legacy room UI at `http://127.0.0.1:8080` and proxies `/ws` and `/health` to `127.0.0.1:3000`. Use an authenticated WebSocket client and the conversation protocol below to test durable messaging, edits, deletion events, and read receipts until the browser UI is migrated.
+Trunk serves the legacy room UI at `http://127.0.0.1:8080` and proxies `/ws` and `/health` to `127.0.0.1:3000`. Use an authenticated WebSocket client and the conversation protocol below to test durable messaging, presence, typing, edits, deletion events, and read receipts until the browser UI is migrated.
 
 ## Single-Binary Production Build
 
@@ -335,7 +352,7 @@ cargo test --workspace
 cargo build --workspace
 ```
 
-Configuration and unauthenticated-upgrade tests do not need a running database. Health, authentication, conversation, message-history, and database-backed WebSocket tests run when `DATABASE_URL` or `TEST_DATABASE_URL` is set; otherwise they print a skip message. Use a disposable test database when setting `TEST_DATABASE_URL`. Authentication coverage includes registration, login, invalid credentials, duplicate identities, expired and invalid tokens, protected routes, logout revocation, password storage, validation, and rate limiting. Week 3 coverage includes public-field privacy, profile updates, search and conversation pagination, concurrent direct-chat deduplication, member-only visibility, owner/member authorization, unknown and duplicate users, transactional batch behavior, member removal, and schema indexes/foreign keys. Week 4 tests use real PostgreSQL and WebSocket connections to verify bidirectional delivery, durable rows, nonmember isolation, idempotent retries, client-ID conflicts, malformed/unknown events, application and protocol heartbeats, reconnect behavior, and stale-connection cleanup. Week 5 coverage includes deterministic keyset pages under identical timestamps and concurrent inserts, reconnect history, member/author authorization, tombstone integrity, monotonic concurrent reads, unread counts, previews, and member-scoped edit/delete/read events.
+Configuration and unauthenticated-upgrade tests do not need a running database. Health, authentication, conversation, message-history, and database-backed WebSocket tests run when `DATABASE_URL` or `TEST_DATABASE_URL` is set; otherwise they print a skip message. Use a disposable test database when setting `TEST_DATABASE_URL`. Authentication coverage includes registration, login, invalid credentials, duplicate identities, expired and invalid tokens, protected routes, logout revocation, password storage, validation, and rate limiting. Week 3 coverage includes public-field privacy, profile updates, search and conversation pagination, concurrent direct-chat deduplication, member-only visibility, owner/member authorization, unknown and duplicate users, transactional batch behavior, member removal, and schema indexes/foreign keys. Week 4 tests use real PostgreSQL and WebSocket connections to verify bidirectional delivery, durable rows, nonmember isolation, idempotent retries, client-ID conflicts, malformed/unknown events, application and protocol heartbeats, reconnect behavior, and stale-connection cleanup. Week 5 coverage includes deterministic keyset pages under identical timestamps and concurrent inserts, reconnect history, member/author authorization, tombstone integrity, monotonic concurrent reads, unread counts, previews, and member-scoped edit/delete/read events. Week 6 unit and real-WebSocket tests cover atomic concurrent multi-device transitions, presence snapshots and privacy, replacement reconnects, monotonic durable last-seen, typing authorization and refresh, six-second automatic expiry, disconnect cleanup, multiple devices typing in one conversation, and the absence of permanent typing messages.
 
 ## Authenticated WebSocket Protocol (`chat-shared`)
 
@@ -345,6 +362,21 @@ Application events are JSON text frames with a `type` discriminator. On connecti
 
 ```json
 { "type": "ready", "user_id": "<uuid>", "heartbeat_interval_secs": 30 }
+```
+
+The next event is an authorized presence snapshot. It includes the caller and contacts sharing a conversation, never arbitrary authenticated users:
+
+```json
+{
+  "type": "presence.snapshot",
+  "users": [
+    {
+      "user_id": "<uuid>",
+      "online": true,
+      "last_seen_at": "<rfc3339-timestamp>"
+    }
+  ]
+}
 ```
 
 ### Client → Server
@@ -373,6 +405,8 @@ Advance a read position without an HTTP request by sending:
 ```
 
 The same membership, same-conversation target, and monotonic sequence rules as the HTTP endpoint apply. An advanced position produces a member-scoped `message.read` event, including on the requesting socket. An older or repeated position returns the current `message.read` receipt only to that socket and is not rebroadcast.
+
+Start or refresh typing with `{ "type": "typing.start", "conversation_id": "<uuid>" }`. Repeat it before the advertised expiry while typing continues. Stop explicitly with `{ "type": "typing.stop", "conversation_id": "<uuid>" }`; a repeated stop is idempotent. Both events require current conversation membership. Nonmembers receive `conversation_not_found`, and no typing event is forwarded to other members. Typing events are transient: do not retain them in `ReconnectState` or replay them after reconnect.
 
 Application heartbeats use `{ "type": "ping", "nonce": "optional" }`. The server also emits WebSocket protocol pings every 30 seconds and closes connections with no inbound activity for 90 seconds. Malformed JSON, unknown events, invalid fields, and binary application frames receive errors without terminating an otherwise healthy connection.
 
@@ -444,7 +478,39 @@ An advanced read position emits the following to active member sockets. For an i
 }
 ```
 
-Other events are `pong` and structured `error`. Errors contain `code`, a safe `message`, optional `client_id`, and `retryable`. Codes include `invalid_json`, `invalid_event`, `unsupported_frame`, `validation_failed`, `conversation_not_found`, `message_not_found`, `message_conflict`, `forbidden`, `database_unavailable`, and `internal_error`. For nonmembers, `conversation_not_found` avoids revealing private conversation existence. Retryable persistence failures require the same `client_id` on retry.
+First-device and final-device transitions emit `presence.changed` to the subject and members sharing a conversation:
+
+```json
+{
+  "type": "presence.changed",
+  "presence": {
+    "user_id": "<uuid>",
+    "online": false,
+    "last_seen_at": "<rfc3339-timestamp>"
+  }
+}
+```
+
+Typing starts are sent to every active member socket, including the typer's other devices. Each start carries a fresh six-second expiry:
+
+```json
+{
+  "type": "typing.start",
+  "conversation_id": "<uuid>",
+  "user_id": "<uuid>",
+  "expires_at": "<rfc3339-timestamp>"
+}
+```
+
+An explicit stop, final-device expiry, or final-device disconnect emits the following only when that user has no remaining typing device in the conversation:
+
+```json
+{ "type": "typing.stop", "conversation_id": "<uuid>", "user_id": "<uuid>" }
+```
+
+Clients should clear a local typing indicator at `expires_at` even if a stop event is delayed, then replace it if a refreshed start arrives. After reconnect, use the new presence snapshot rather than assuming prior online or typing state.
+
+Other events are `pong` and structured `error`. Errors contain `code`, a safe `message`, optional `client_id`, and `retryable`. Codes include `invalid_json`, `invalid_event`, `unsupported_frame`, `validation_failed`, `conversation_not_found`, `message_not_found`, `message_conflict`, `forbidden`, `presence_unavailable`, `database_unavailable`, and `internal_error`. For nonmembers, `conversation_not_found` avoids revealing private conversation existence. Retryable persistence failures require the same `client_id` on retry.
 
 `ReconnectState` in `chat-shared` implements the client-side contract: `track_send` retains pending events, `pending_events` replays them after reconnect, `acknowledge` removes confirmed sends, and `should_deliver` suppresses duplicate message IDs. Delivery is an in-memory optimization only; fan-out occurs after PostgreSQL commits. Bounded queues disconnect stale or backlogged sockets, and no connection-manager lock is held across database operations or socket writes.
 
