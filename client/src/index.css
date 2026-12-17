@@ -1,0 +1,334 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    /* Primitive palette: warm bone, clay, brick, and functional status hues. */
+    --bone-50: 0.982 0.005 85;
+    --bone-100: 0.965 0.008 82;
+    --bone-200: 0.918 0.012 78;
+    --clay-300: 0.84 0.014 72;
+    --brick-700: 0.34 0.075 35;
+    --brick-900: 0.22 0.045 35;
+    --red-600: 0.48 0.18 28;
+
+    /* Semantic tokens. */
+    --background: var(--bone-50);
+    --foreground: 0.25 0.025 48;
+    --card: var(--bone-50);
+    --card-foreground: var(--foreground);
+    --popover: var(--bone-50);
+    --popover-foreground: var(--foreground);
+    --primary: var(--red-600);
+    --primary-foreground: var(--bone-50);
+    --secondary: var(--bone-100);
+    --secondary-foreground: var(--foreground);
+    --muted: var(--bone-100);
+    --muted-foreground: 0.43 0.018 62;
+    --accent: var(--bone-200);
+    --accent-foreground: var(--foreground);
+    --destructive: 0.5 0.18 27;
+    --destructive-foreground: var(--bone-50);
+    --border: 0.865 0.012 75;
+    --input: 0.865 0.012 75;
+    --ring: 0.48 0.18 28;
+    --radius: 0.5rem;
+    --sidebar-background: var(--bone-100);
+    --sidebar-foreground: var(--foreground);
+    --sidebar-primary: var(--primary);
+    --sidebar-primary-foreground: var(--primary-foreground);
+    --sidebar-accent: var(--bone-200);
+    --sidebar-accent-foreground: var(--foreground);
+    --sidebar-border: var(--border);
+    --sidebar-ring: var(--ring);
+
+    /* Component tokens. */
+    --rail: 0.94 0.01 80;
+    --sidebar-panel: var(--bone-50);
+    --auth: var(--brick-900);
+    --auth-foreground: var(--bone-50);
+    --online: 0.63 0.15 154;
+    --offline: 0.62 0.014 65;
+    --read: 0.9 0.06 225;
+  }
+
+  .dark {
+    --background: 0.17 0.008 65;
+    --foreground: 0.955 0.007 82;
+    --card: 0.2 0.009 65;
+    --card-foreground: var(--foreground);
+    --popover: 0.215 0.01 65;
+    --popover-foreground: var(--foreground);
+    --primary: 0.53 0.17 28;
+    --primary-foreground: 0.985 0.004 85;
+    --secondary: 0.235 0.011 65;
+    --secondary-foreground: var(--foreground);
+    --muted: 0.235 0.011 65;
+    --muted-foreground: 0.72 0.014 72;
+    --accent: 0.285 0.014 65;
+    --accent-foreground: var(--foreground);
+    --destructive: 0.57 0.16 27;
+    --destructive-foreground: var(--bone-50);
+    --border: 0.31 0.012 65;
+    --input: 0.34 0.013 65;
+    --ring: 0.68 0.13 30;
+    --sidebar-background: 0.19 0.009 65;
+    --sidebar-foreground: var(--foreground);
+    --sidebar-primary: var(--primary);
+    --sidebar-primary-foreground: var(--primary-foreground);
+    --sidebar-accent: 0.285 0.014 65;
+    --sidebar-accent-foreground: var(--foreground);
+    --sidebar-border: var(--border);
+    --sidebar-ring: var(--ring);
+    --rail: 0.135 0.008 65;
+    --sidebar-panel: 0.19 0.009 65;
+    --online: 0.72 0.15 154;
+    --offline: 0.57 0.014 65;
+    --read: 0.9 0.06 225;
+  }
+
+  * {
+    @apply border-border;
+    box-sizing: border-box;
+  }
+
+  html {
+    font-family: 'Hanken Grotesk Variable', sans-serif;
+    background: oklch(var(--background));
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    @apply m-0 bg-background text-foreground;
+    min-width: 320px;
+    min-height: 100dvh;
+    font-size: 16px;
+    line-height: 1.5;
+    overflow-x: hidden;
+  }
+
+  button, a, input, textarea {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid oklch(var(--ring));
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: oklch(var(--primary) / 0.2);
+  }
+}
+
+@layer components {
+  .section-label {
+    @apply font-mono text-xs font-medium tracking-[0.16em] text-muted-foreground uppercase;
+  }
+
+  .form-alert {
+    @apply mb-5 rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-foreground;
+  }
+
+  .field-error {
+    @apply text-xs font-medium text-destructive;
+  }
+
+  .rail-button {
+    @apply grid size-11 place-items-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground;
+  }
+
+  .rail-button svg {
+    @apply size-4;
+  }
+
+  .rail-button.is-active {
+    @apply bg-accent text-foreground;
+  }
+
+  .conversation-row {
+    @apply flex min-h-[72px] items-center gap-3 rounded-md px-3 py-3 transition-colors duration-150 hover:bg-accent focus-visible:bg-accent;
+  }
+
+  .conversation-row.is-selected {
+    background: oklch(var(--primary) / 0.09);
+    box-shadow: inset 1px 0 0 oklch(var(--primary));
+  }
+
+  .avatar {
+    background: oklch(var(--bone-200));
+    color: oklch(var(--brick-700));
+  }
+
+  .dark .avatar {
+    background: oklch(var(--accent));
+    color: oklch(var(--foreground));
+  }
+
+  .message-bubble {
+    border-radius: 12px;
+    box-shadow: 0 1px 1px oklch(var(--foreground) / 0.04);
+  }
+
+  .message-bubble.is-own {
+    background: oklch(var(--primary));
+    color: oklch(var(--primary-foreground));
+  }
+
+  .message-bubble.is-peer {
+    background: oklch(var(--secondary));
+    color: oklch(var(--secondary-foreground));
+    border: 1px solid oklch(var(--border) / 0.75);
+  }
+
+  .message-bubble.is-pending {
+    opacity: 0.72;
+  }
+
+  .composer {
+    background: oklch(var(--secondary));
+    border-color: oklch(var(--border));
+    box-shadow: none;
+  }
+
+  .connection-banner {
+    @apply flex min-h-11 shrink-0 items-center gap-2 border-b bg-secondary px-4 py-2 text-xs font-medium text-secondary-foreground;
+  }
+
+  .connection-banner > svg {
+    @apply size-4 shrink-0;
+  }
+
+  .connection-banner.is-error {
+    background: oklch(var(--destructive) / 0.1);
+    color: oklch(var(--foreground));
+  }
+
+  .typing-dots {
+    @apply inline-flex items-center gap-1;
+  }
+
+  .typing-dots i {
+    @apply size-1.5 rounded-full bg-primary;
+    animation: typing-pulse 1.4s ease-in-out infinite;
+  }
+
+  .typing-dots i:nth-child(2) { animation-delay: 160ms; }
+  .typing-dots i:nth-child(3) { animation-delay: 320ms; }
+}
+
+.chat-app {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  height: 100dvh;
+  min-height: 100dvh;
+  overflow: hidden;
+}
+
+.chat-sidebar,
+.chat-main {
+  min-height: 0;
+  height: 100dvh;
+}
+
+.chat-sidebar {
+  display: flex;
+}
+
+.chat-main {
+  display: none;
+  flex-direction: column;
+}
+
+.chat-app.has-selection .chat-sidebar {
+  display: none;
+}
+
+.chat-app.has-selection .chat-main {
+  display: flex;
+}
+
+.message-scroll {
+  scrollbar-color: oklch(var(--border)) transparent;
+  scrollbar-width: thin;
+}
+
+.message-scroll::-webkit-scrollbar,
+.chat-sidebar ::-webkit-scrollbar {
+  width: 6px;
+}
+
+.message-scroll::-webkit-scrollbar-thumb,
+.chat-sidebar ::-webkit-scrollbar-thumb {
+  background: oklch(var(--border));
+  border-radius: 6px;
+}
+
+.auth-orbit {
+  position: absolute;
+  right: -14rem;
+  bottom: -16rem;
+  width: 34rem;
+  height: 34rem;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  opacity: 0.08;
+  pointer-events: none;
+}
+
+.auth-orbit::before,
+.auth-orbit::after {
+  content: '';
+  position: absolute;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+}
+
+.auth-orbit::before { inset: 4rem; }
+.auth-orbit::after { inset: 9rem; }
+
+@keyframes typing-pulse {
+  0%, 70%, 100% { opacity: 0.35; transform: translateY(0); }
+  35% { opacity: 1; transform: translateY(-2px); }
+}
+
+@media (min-width: 768px) {
+  .chat-app {
+    grid-template-columns: 68px 300px minmax(0, 1fr);
+  }
+
+  .chat-sidebar,
+  .chat-main,
+  .chat-app.has-selection .chat-sidebar,
+  .chat-app.has-selection .chat-main {
+    display: flex;
+    height: 100dvh;
+  }
+}
+
+@media (min-width: 1280px) {
+  .chat-app {
+    grid-template-columns: 72px 344px minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 767px) {
+  .message-line {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
