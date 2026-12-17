@@ -1,6 +1,6 @@
 # RustChat — Real-Time Chat Application
 
-A full-stack direct and group chat application built in Rust. The Axum backend uses Tokio, SQLx, and PostgreSQL; the **PulseChat** browser client uses Leptos.
+A full-stack direct and group chat application. The Axum backend uses Tokio, SQLx, and PostgreSQL; the responsive browser client uses React, TypeScript, Vite, Tailwind CSS, Zustand, and the native WebSocket API.
 
 ## Features
 
@@ -12,17 +12,19 @@ A full-stack direct and group chat application built in Rust. The Axum backend u
 - Multi-device online/offline presence with private snapshots and durable last-seen timestamps.
 - Per-device typing indicators with refresh, automatic expiry, and disconnect cleanup.
 - Bounded socket queues, stale-connection eviction, and ping/pong heartbeats.
+- Responsive desktop/mobile chat UI with protected routes, dark/light themes, and accessible forms.
+- Live delivery/read states, reconnecting outbox retries, presence, and typing indicators.
 - Membership-scoped real-time events and safe, sanitized errors.
 
-PostgreSQL stores durable data. Online status, active connections, and typing leases remain in memory. The legacy Leptos room UI is still present, but the browser UI has not yet migrated to the authenticated conversation protocol.
+PostgreSQL stores durable data. Online status, active connections, and typing leases remain in memory. HTTP and WebSocket clients are isolated from UI components, and typed contracts mirror the Rust API and shared protocol.
 
 ## Quick Start
 
 ### Prerequisites
 
 - Stable Rust toolchain
+- Node.js 20 or newer and npm
 - Docker with Docker Compose
-- Optional: Trunk and the `wasm32-unknown-unknown` Rust target for frontend development
 
 ### Backend
 
@@ -46,10 +48,11 @@ Never commit `.env` or reuse signing secrets across environments.
 
 ```bash
 cd client
-trunk serve --open
+npm install
+npm run dev
 ```
 
-Trunk serves the legacy UI at `http://127.0.0.1:8080` and proxies `/ws` and `/health` to the backend.
+Vite serves the React client at `http://127.0.0.1:5173` and proxies `/api`, `/ws`, and `/health` to the backend. `VITE_API_URL` and `VITE_WS_URL` are optional public endpoint overrides; never place server secrets in `VITE_*` variables.
 
 ## Main HTTP Routes
 
@@ -129,7 +132,7 @@ See `.env.example` for the complete safe template.
 ## Project Structure
 
 ```text
-client/   Leptos browser client
+client/   React browser client, typed HTTP/WebSocket clients, stores, and tests
 server/   Axum API, WebSocket lifecycle, repositories, migrations, and tests
 shared/   Shared protocol types and reconnect/deduplication helpers
 ```
@@ -143,15 +146,24 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --workspace
+
+cd client
+npm run lint
+npm test
+npm run build
+# With the backend running and Playwright Chromium installed:
+npx playwright install chromium
+npm run test:e2e
 ```
 
-Tests cover authentication, authorization, conversations, pagination, concurrent reads and writes, message mutations, receipts, presence privacy, multiple devices, reconnects, typing expiry, heartbeats, and stale-connection cleanup. Database-backed tests use `TEST_DATABASE_URL` or `DATABASE_URL` and otherwise print a skip message.
+Tests cover authentication, authorization, conversations, pagination, concurrent reads and writes, message mutations, receipts, presence privacy, multiple devices, reconnects, typing expiry, heartbeats, and stale-connection cleanup. Database-backed tests use `TEST_DATABASE_URL` or `DATABASE_URL` and otherwise print a skip message. Frontend tests cover critical auth/chat flows, while Playwright exercises real two-browser messaging, responsive layouts, and offline recovery.
 
 ## Production Build
 
 ```bash
 cd client
-trunk build --release
+npm install
+npm run build
 cd ..
 cargo run --release -p chat-server
 ```
