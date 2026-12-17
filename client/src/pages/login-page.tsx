@@ -8,7 +8,6 @@ import { AuthLayout } from '@/components/auth/auth-layout'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, authApi } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth-store'
 
 const loginSchema = z.object({
