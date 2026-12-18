@@ -19,6 +19,8 @@ interface AuthState {
   login: (email: string, password: string) => Promise<void>
   logout: () => Promise<void>
   updateProfile: (payload: { username?: string; email?: string }) => Promise<void>
+  uploadAvatar: (file: File, onProgress?: (percent: number) => void) => Promise<void>
+  deleteAvatar: () => Promise<void>
   clearError: () => void
 }
 
@@ -80,6 +82,18 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   updateProfile: async (payload) => {
     const user = await authApi.updateProfile(payload)
+    updateStoredUser(user)
+    set({ user })
+  },
+
+  uploadAvatar: async (file, onProgress) => {
+    const user = await authApi.uploadAvatar(file, onProgress)
+    updateStoredUser(user)
+    set({ user })
+  },
+
+  deleteAvatar: async () => {
+    const user = await authApi.deleteAvatar()
     updateStoredUser(user)
     set({ user })
   },

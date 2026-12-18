@@ -1,3 +1,5 @@
+import type { Attachment } from '@/types/chat'
+
 export function initials(username: string): string {
   return username.replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase()
 }
@@ -36,6 +38,20 @@ export function formatLastSeen(value: string): string {
   return `Last seen ${new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(date)}`
 }
 
-export function messagePreview(content: string, deletedAt: string | null): string {
-  return deletedAt ? 'Message deleted' : content
+export function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function messagePreview(content: string, deletedAt: string | null, attachments?: Attachment[]): string {
+  if (deletedAt) return 'Message deleted'
+  if (content) return content
+  if (attachments && attachments.length > 0) {
+    if (attachments.length === 1) {
+      return attachments[0].kind === 'image' ? `Image: ${attachments[0].filename}` : `File: ${attachments[0].filename}`
+    }
+    return `${attachments.length} attachments`
+  }
+  return ''
 }

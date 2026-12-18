@@ -29,3 +29,11 @@ class ResizeObserverMock {
 
 window.ResizeObserver = ResizeObserverMock
 Element.prototype.scrollTo = vi.fn()
+Element.prototype.scrollIntoView = vi.fn()
+if (typeof URL.createObjectURL !== 'function') {
+  URL.createObjectURL = vi.fn(() => 'blob:mock-url')
+}
+if (typeof URL.revokeObjectURL !== 'function') {
+  URL.revokeObjectURL = vi.fn()
+}
+

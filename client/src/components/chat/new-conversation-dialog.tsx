@@ -180,7 +180,7 @@ export function NewConversationDialog({ open, onOpenChange, initialTab = 'direct
                           : setSelected((current) => isSelected ? current.filter((item) => item.id !== user.id) : [...current, user])}
                         className="flex min-h-14 w-full cursor-pointer items-center gap-3 rounded-md px-3 text-left transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
                       >
-                        <ChatAvatar username={user.username} size="sm" />
+                        <ChatAvatar username={user.username} avatarUrl={user.avatar_url} size="sm" />
                         <span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold">{user.username}</span><span className="text-xs text-muted-foreground">{tab === 'direct' ? 'Start a direct conversation' : isSelected ? 'Selected' : 'Add to group'}</span></span>
                         {creating && tab === 'direct' ? <LoaderCircle className="size-4 animate-spin" /> : isSelected ? <span className="font-mono text-[10px] text-primary">ADDED</span> : <UserPlus className="size-4 text-muted-foreground" />}
                       </button>

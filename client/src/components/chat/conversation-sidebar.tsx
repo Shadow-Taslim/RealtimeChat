@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react'
-import { LoaderCircle, MessageSquarePlus, Plus, Search, UsersRound } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { LoaderCircle, MessageSquarePlus, Plus, Search, TextSearch, UsersRound, X } from 'lucide-react'
 import { Link } from 'react-router'
 import { Brand } from '@/components/chat/brand'
 import { ChatAvatar } from '@/components/chat/chat-avatar'
@@ -7,17 +7,20 @@ import { ProfileMenu } from '@/components/chat/profile-menu'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
+import { chatApi } from '@/lib/api'
 import { formatConversationTime, messagePreview } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth-store'
 import { conversationPeer, conversationTitle, useChatStore } from '@/stores/chat-store'
+import type { Conversation } from '@/types/chat'
 
 interface ConversationSidebarProps {
   selectedId?: string
   onSearch: () => void
+  onSearchMessages: () => void
   onNew: () => void
 }
 
-export function ConversationSidebar({ selectedId, onSearch, onNew }: ConversationSidebarProps) {
+export function ConversationSidebar({ selectedId, onSearch, onSearchMessages, onNew }: ConversationSidebarProps) {
   const userId = useAuthStore((state) => state.user?.id || '')
   const {
     conversations,
@@ -29,18 +32,62 @@ export function ConversationSidebar({ selectedId, onSearch, onNew }: Conversatio
     fetchConversations,
   } = useChatStore()
   const [filter, setFilter] = useState('')
+  const [remoteResults, setRemoteResults] = useState<Conversation[] | null>(null)
+  const [remoteSearching, setRemoteSearching] = useState(false)
+
+  useEffect(() => {
+    const trimmed = filter.trim()
+    if (!trimmed) return
+    let cancelled = false
+    const timer = setTimeout(async () => {
+      try {
+        const res = await chatApi.conversations(1, 100, trimmed)
+        if (!cancelled) setRemoteResults(res.items)
+      } catch {
+        if (!cancelled) setRemoteResults(null)
+      } finally {
+        if (!cancelled) setRemoteSearching(false)
+      }
+    }, 220)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [filter])
+
+  const updateFilter = (next: string) => {
+    setFilter(next)
+    if (next.trim()) {
+      setRemoteSearching(true)
+    } else {
+      setRemoteResults(null)
+      setRemoteSearching(false)
+    }
+  }
+
   const visible = useMemo(() => {
     const query = filter.trim().toLowerCase()
     if (!query) return conversations
-    return conversations.filter((conversation) => conversationTitle(conversation, userId).toLowerCase().includes(query))
-  }, [conversations, filter, userId])
+    if (remoteResults) return remoteResults
+    return conversations.filter((conversation) => {
+      const title = conversationTitle(conversation, userId).toLowerCase()
+      const members = conversation.members.map((m) => m.user.username.toLowerCase()).join(' ')
+      const last = conversation.last_message?.content?.toLowerCase() || ''
+      return title.includes(query) || members.includes(query) || last.includes(query)
+    })
+  }, [conversations, filter, remoteResults, userId])
 
   return (
     <aside className="flex min-h-0 flex-1 flex-col bg-sidebar-panel md:h-dvh" aria-label="Conversations">
       <div className="border-b px-5 py-4">
         <div className="flex items-center justify-between md:hidden">
           <Brand />
-          <div className="flex items-center gap-1"><ProfileMenu /></div>
+          <div className="flex items-center gap-1">
+            <Button variant="ghost" size="icon" onClick={onSearchMessages} aria-label="Search messages" title="Search messages">
+              <TextSearch />
+            </Button>
+            <ProfileMenu />
+          </div>
         </div>
         <div className="mt-5 flex items-center justify-between md:mt-2">
           <div>
@@ -56,9 +103,38 @@ export function ConversationSidebar({ selectedId, onSearch, onNew }: Conversatio
           Find people or start a chat
           <kbd className="ml-auto hidden rounded border px-1.5 py-0.5 font-mono text-[10px] sm:inline">/</kbd>
         </button>
-        <div className="relative mt-3">
-          <label htmlFor="conversation-filter" className="sr-only">Filter conversations</label>
-          <Input id="conversation-filter" value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Filter conversations" className="border-0 bg-transparent px-0 shadow-none focus-visible:ring-0" />
+        <div className="mt-3 flex items-center gap-1">
+          <div className="relative flex-1">
+            <label htmlFor="conversation-filter" className="sr-only">Filter conversations</label>
+            <Input
+              id="conversation-filter"
+              value={filter}
+              onChange={(event) => updateFilter(event.target.value)}
+              placeholder="Search conversations"
+              className="border-0 bg-transparent px-0 pr-8 shadow-none focus-visible:ring-0"
+            />
+            {filter && (
+              <button
+                type="button"
+                onClick={() => updateFilter('')}
+                className="absolute top-1/2 right-0 grid size-8 -translate-y-1/2 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                aria-label="Clear conversation search"
+              >
+                {remoteSearching ? <LoaderCircle className="size-3.5 animate-spin" /> : <X className="size-3.5" />}
+              </button>
+            )}
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="hidden shrink-0 gap-1.5 text-xs text-muted-foreground md:inline-flex"
+            onClick={onSearchMessages}
+            title="Search messages (Ctrl+K)"
+          >
+            <TextSearch className="size-3.5" />
+            Messages
+          </Button>
         </div>
       </div>
 
@@ -80,7 +156,7 @@ export function ConversationSidebar({ selectedId, onSearch, onNew }: Conversatio
             <div className="max-w-64">
               <span className="mx-auto grid size-12 place-items-center rounded-full border border-dashed"><MessageSquarePlus className="size-5 text-muted-foreground" /></span>
               <p className="mt-4 font-semibold">{filter ? 'No matching conversations' : 'Start your first conversation'}</p>
-              <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{filter ? 'Try another name or clear the filter.' : 'Find someone you know and send a message.'}</p>
+              <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{filter ? 'Try another name or clear the search.' : 'Find someone you know and send a message.'}</p>
               {!filter && <Button className="mt-5" onClick={onSearch}><Search /> Find people</Button>}
             </div>
           </div>
@@ -91,7 +167,7 @@ export function ConversationSidebar({ selectedId, onSearch, onNew }: Conversatio
               const peer = conversationPeer(conversation, userId)
               const online = peer ? presence[peer.id]?.online : undefined
               const preview = conversation.last_message
-                ? `${conversation.last_message.sender_id === userId ? 'You: ' : ''}${messagePreview(conversation.last_message.content, conversation.last_message.deleted_at)}`
+                ? `${conversation.last_message.sender_id === userId ? 'You: ' : ''}${messagePreview(conversation.last_message.content, conversation.last_message.deleted_at, conversation.last_message.attachments)}`
                 : conversation.kind === 'group' ? `${conversation.members.length} members` : 'No messages yet'
               return (
                 <li key={conversation.id}>
@@ -100,7 +176,11 @@ export function ConversationSidebar({ selectedId, onSearch, onNew }: Conversatio
                     className={`conversation-row group ${selectedId === conversation.id ? 'is-selected' : ''}`}
                     aria-current={selectedId === conversation.id ? 'page' : undefined}
                   >
-                    <ChatAvatar username={title} online={conversation.kind === 'direct' ? online : undefined} />
+                    <ChatAvatar
+                      username={title}
+                      avatarUrl={conversation.kind === 'direct' ? peer?.avatar_url : null}
+                      online={conversation.kind === 'direct' ? online : undefined}
+                    />
                     <span className="min-w-0 flex-1">
                       <span className="flex items-baseline gap-2">
                         <span className="truncate text-sm font-semibold">{title}</span>
@@ -117,7 +197,7 @@ export function ConversationSidebar({ selectedId, onSearch, onNew }: Conversatio
             })}
           </ul>
         )}
-        {conversationPage < conversationTotalPages && (
+        {conversationPage < conversationTotalPages && !filter.trim() && (
           <Button variant="ghost" className="mt-2 w-full" disabled={conversationsLoading} onClick={() => void fetchConversations(conversationPage + 1, true)}>
             {conversationsLoading ? <LoaderCircle className="animate-spin" /> : <UsersRound />}
             Load more conversations

@@ -3,12 +3,14 @@ export interface User {
   username: string
   email: string
   created_at: string
+  avatar_url?: string | null
 }
 
 export interface PublicUser {
   id: string
   username: string
   created_at: string
+  avatar_url?: string | null
 }
 
 export interface AuthResponse {
@@ -16,6 +18,41 @@ export interface AuthResponse {
   token_type: 'Bearer'
   expires_in: number
   user: User
+}
+
+export interface ReactionSummary {
+  emoji: string
+  count: number
+  user_ids: string[]
+}
+
+export interface Attachment {
+  id: string
+  conversation_id: string
+  uploader_id: string
+  filename: string
+  mime_type: string
+  size_bytes: number
+  kind: 'image' | 'file'
+  width: number | null
+  height: number | null
+  created_at: string
+  url: string
+}
+
+export interface ReplyPreview {
+  id: string
+  sender_id: string
+  sender_username: string
+  content: string
+  deleted_at: string | null
+  attachment_count: number
+}
+
+export interface ForwardedPreview {
+  message_id: string
+  conversation_id: string
+  sender_username: string
 }
 
 export interface ConversationMessage {
@@ -29,6 +66,20 @@ export interface ConversationMessage {
   created_at: string
   edited_at: string | null
   deleted_at: string | null
+  reply_to_message_id?: string | null
+  reply_to?: ReplyPreview | null
+  forwarded_from?: ForwardedPreview | null
+  attachments?: Attachment[]
+  reactions?: ReactionSummary[]
+}
+
+export interface MessageSearchResult {
+  message: ConversationMessage
+  conversation_id: string
+  conversation_title: string
+  conversation_kind: 'direct' | 'group' | string
+  rank: number
+  snippet: string
 }
 
 export interface ReadReceipt {
@@ -80,8 +131,11 @@ export type ClientEvent =
       conversation_id: string
       client_id: string
       content: string
+      reply_to_message_id?: string | null
+      attachment_ids?: string[]
     }
   | { type: 'message.read'; conversation_id: string; message_id: string }
+  | { type: 'reaction.add' | 'reaction.remove'; conversation_id: string; message_id: string; emoji: string }
   | { type: 'typing.start' | 'typing.stop'; conversation_id: string }
   | { type: 'ping'; nonce: string | null }
 
@@ -94,6 +148,12 @@ export type ServerEvent =
       conversation_id: string
       message_id: string
       deleted_at: string
+    }
+  | {
+      type: 'message.reactions'
+      conversation_id: string
+      message_id: string
+      reactions: ReactionSummary[]
     }
   | { type: 'message.read'; receipt: ReadReceipt }
   | { type: 'presence.snapshot'; users: PresenceState[] }
@@ -128,6 +188,9 @@ export interface PendingMessage {
   created_at: string
   status: 'queued' | 'sending' | 'retryable' | 'failed'
   error?: string
+  reply_to_message_id?: string | null
+  reply_to?: ReplyPreview | null
+  attachments?: Attachment[]
 }
 
 export interface ValidationIssue {

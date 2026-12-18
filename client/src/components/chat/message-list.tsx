@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef } from 'react'
-import { ArrowDown, LoaderCircle, MessageSquareText, RotateCcw, X } from 'lucide-react'
+import { ArrowDown, LoaderCircle, MessageSquareText, Paperclip, RotateCcw, X } from 'lucide-react'
 import { MessageItem } from '@/components/chat/message-item'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -12,9 +12,11 @@ interface MessageListProps {
   conversationId: string
   onEdit: (message: ConversationMessage) => void
   onDelete: (message: ConversationMessage) => void
+  onReply: (message: ConversationMessage) => void
+  onForward: (message: ConversationMessage) => void
 }
 
-export function MessageList({ conversationId, onEdit, onDelete }: MessageListProps) {
+export function MessageList({ conversationId, onEdit, onDelete, onReply, onForward }: MessageListProps) {
   const ownId = useAuthStore((state) => state.user?.id || '')
   const {
     messages,
@@ -22,9 +24,12 @@ export function MessageList({ conversationId, onEdit, onDelete }: MessageListPro
     outbox,
     receipts,
     delivery,
+    highlightedMessageId,
     loadHistory,
     retryPending,
     dismissPending,
+    toggleReaction,
+    setHighlightedMessage,
   } = useChatStore()
   const items = useMemo(() => messages[conversationId] || [], [messages, conversationId])
   const pending = outbox[conversationId] || []
@@ -40,6 +45,18 @@ export function MessageList({ conversationId, onEdit, onDelete }: MessageListPro
     }
     previousLast.current = lastId
   }, [lastId, lastPending])
+
+  useEffect(() => {
+    if (!highlightedMessageId || !scrollRef.current) return
+    const target = scrollRef.current.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(highlightedMessageId)}"]`)
+    if (target && typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+  }, [highlightedMessageId, items.length])
+
+  const jumpToMessage = (messageId: string) => {
+    setHighlightedMessage(messageId)
+  }
 
   const readThrough = useMemo(() => {
     const sequences = Object.values(receipts[conversationId] || {})
@@ -83,11 +100,17 @@ export function MessageList({ conversationId, onEdit, onDelete }: MessageListPro
                 <MessageItem
                   message={message}
                   own={message.sender_id === ownId}
+                  ownId={ownId}
                   showSender={showSender}
                   delivery={delivery[message.id]}
                   read={message.sequence <= readThrough}
+                  highlighted={highlightedMessageId === message.id}
                   onEdit={() => onEdit(message)}
                   onDelete={() => onDelete(message)}
+                  onReply={() => onReply(message)}
+                  onForward={() => onForward(message)}
+                  onToggleReaction={(emoji) => void toggleReaction(conversationId, message.id, emoji)}
+                  onJumpToMessage={jumpToMessage}
                 />
               </Fragment>
             )
@@ -96,7 +119,21 @@ export function MessageList({ conversationId, onEdit, onDelete }: MessageListPro
             <li key={message.client_id} className="flex justify-end px-4 py-1 sm:px-6">
               <div className="max-w-[min(78%,680px)]">
                 <div className="message-bubble is-own is-pending rounded-br-sm px-3.5 py-2.5">
-                  <p className="text-[15px] leading-relaxed break-words whitespace-pre-wrap">{message.content}</p>
+                  {message.reply_to && (
+                    <div className="mb-2 rounded border-l-2 border-primary-foreground/70 bg-black/15 px-2.5 py-1 text-xs">
+                      <span className="block font-mono text-[10px] font-semibold">{message.reply_to.sender_username}</span>
+                      <span className="block truncate opacity-85">{message.reply_to.content || 'Attachment'}</span>
+                    </div>
+                  )}
+                  {message.content && (
+                    <p className="text-[15px] leading-relaxed break-words whitespace-pre-wrap">{message.content}</p>
+                  )}
+                  {message.attachments && message.attachments.length > 0 && (
+                    <p className="mt-1 flex items-center gap-1 text-xs opacity-90">
+                      <Paperclip className="size-3.5" />
+                      {message.attachments.length} attachment{message.attachments.length === 1 ? '' : 's'}
+                    </p>
+                  )}
                   <div className="mt-1 flex items-center justify-end gap-2 font-mono text-[9px] text-primary-foreground/70">
                     {message.status === 'failed' || message.status === 'retryable' ? 'Not sent' : message.status === 'queued' ? 'Waiting to reconnect' : 'Sending…'}
                   </div>

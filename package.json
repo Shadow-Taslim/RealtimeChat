@@ -11,12 +11,15 @@
     "build": "npm --prefix client run build && tsc --noEmit",
     "lint": "npm --prefix client run lint",
     "start": "NODE_ENV=production tsx server.ts",
-    "test": "npm --prefix client run test"
+    "test:server": "tsx --test server.test.ts",
+    "test": "npm --prefix client run test && npm run test:server"
   },
   "dependencies": {
+    "@types/multer": "^2.3.0",
     "bcryptjs": "^3.0.2",
     "express": "^5.1.0",
     "jsonwebtoken": "^9.0.2",
+    "multer": "^2.5.0",
     "ws": "^8.18.1"
   },
   "devDependencies": {

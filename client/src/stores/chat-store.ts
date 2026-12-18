@@ -3,13 +3,16 @@ import { ApiError, chatApi } from '@/lib/api'
 import { realtime } from '@/lib/realtime'
 import { useAuthStore } from '@/stores/auth-store'
 import type {
+  Attachment,
   ConnectionStatus,
   Conversation,
   ConversationMessage,
   MessageHistory,
   PendingMessage,
   PresenceState,
+  ReactionSummary,
   ReadReceipt,
+  ReplyPreview,
   ServerEvent,
 } from '@/types/chat'
 
@@ -19,6 +22,11 @@ export interface HistoryState {
   error: string | null
   nextCursor: string | null
   hasMore: boolean
+}
+
+export interface SendMessageOptions {
+  replyTo?: ReplyPreview | null
+  attachments?: Attachment[]
 }
 
 interface ChatState {
@@ -38,14 +46,15 @@ interface ChatState {
   delivery: Record<string, 'sent' | 'delivered'>
   connectionStatus: ConnectionStatus
   realtimeError: string | null
-  fetchConversations: (page?: number, append?: boolean) => Promise<void>
+  highlightedMessageId: string | null
+  fetchConversations: (page?: number, append?: boolean, query?: string) => Promise<void>
   loadConversation: (id: string) => Promise<Conversation | null>
   loadHistory: (id: string, older?: boolean) => Promise<void>
   createDirect: (userId: string) => Promise<Conversation>
   createGroup: (name: string, memberIds: string[]) => Promise<Conversation>
   addMembers: (conversationId: string, memberIds: string[]) => Promise<Conversation>
   removeMember: (conversationId: string, userId: string) => Promise<void>
-  sendMessage: (conversationId: string, content: string) => boolean
+  sendMessage: (conversationId: string, content: string, options?: SendMessageOptions) => boolean
   retryPending: (conversationId: string, clientId: string) => void
   dismissPending: (conversationId: string, clientId: string) => void
   sendTyping: (conversationId: string, start: boolean) => void
@@ -54,6 +63,9 @@ interface ChatState {
   flushOutbox: () => void
   editMessage: (conversationId: string, messageId: string, content: string) => Promise<void>
   deleteMessage: (conversationId: string, messageId: string) => Promise<void>
+  toggleReaction: (conversationId: string, messageId: string, emoji: string) => Promise<void>
+  forwardMessage: (conversationId: string, messageId: string, targetConversationId: string) => Promise<ConversationMessage>
+  setHighlightedMessage: (messageId: string | null) => void
   markRead: (conversationId: string) => Promise<void>
   reset: () => void
 }
@@ -83,10 +95,12 @@ const initialState = {
   delivery: {},
   connectionStatus: 'idle' as ConnectionStatus,
   realtimeError: null,
+  highlightedMessageId: null,
 }
 
 const typingTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const readRequests = new Set<string>()
+let highlightTimer: ReturnType<typeof setTimeout> | null = null
 
 function errorMessage(error: unknown): string {
   return error instanceof ApiError ? error.message : 'The request failed. Try again.'
@@ -132,6 +146,16 @@ function withMessage(conversation: Conversation, message: ConversationMessage, o
     last_message: isNew ? message : conversation.last_message,
     unread_count: isNew && !ownMessage ? conversation.unread_count + 1 : conversation.unread_count,
   }
+}
+
+function applyReactionList(
+  messages: ConversationMessage[],
+  messageId: string,
+  reactions: ReactionSummary[],
+): ConversationMessage[] {
+  return messages.map((message) =>
+    message.id === messageId ? { ...message, reactions } : message,
+  )
 }
 
 export function conversationTitle(conversation: Conversation, userId: string): string {
@@ -208,11 +232,11 @@ export const useChatStore = create<ChatState>((set, get) => {
   return {
     ...initialState,
 
-    fetchConversations: async (page = 1, append = false) => {
+    fetchConversations: async (page = 1, append = false, query?: string) => {
       if (get().conversationsLoading) return
       set({ conversationsLoading: true, conversationsError: null })
       try {
-        const response = await chatApi.conversations(page)
+        const response = await chatApi.conversations(page, 100, query)
         set((state) => ({
           conversations: append
             ? sortConversations([...state.conversations, ...response.items.filter((item) => !state.conversations.some((existing) => existing.id === item.id))])
@@ -299,15 +323,19 @@ export const useChatStore = create<ChatState>((set, get) => {
       }))
     },
 
-    sendMessage: (conversationId, rawContent) => {
+    sendMessage: (conversationId, rawContent, options) => {
       const content = rawContent.trim()
-      if (!content || content.length > 2000) return false
+      const attachments = options?.attachments || []
+      if ((!content && attachments.length === 0) || content.length > 2000) return false
+      const replyToId = options?.replyTo?.id || null
       const pending: PendingMessage = {
         client_id: crypto.randomUUID(),
         conversation_id: conversationId,
         content,
         created_at: new Date().toISOString(),
         status: 'queued',
+        ...(replyToId ? { reply_to_message_id: replyToId, reply_to: options?.replyTo || null } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
       }
       set((state) => ({
         outbox: {
@@ -315,11 +343,14 @@ export const useChatStore = create<ChatState>((set, get) => {
           [conversationId]: [...(state.outbox[conversationId] || []), pending],
         },
       }))
+      const attachmentIds = attachments.map((item) => item.id)
       const sent = realtime.send({
         type: 'message.send',
         conversation_id: conversationId,
         client_id: pending.client_id,
         content,
+        ...(replyToId ? { reply_to_message_id: replyToId } : {}),
+        ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
       })
       set((state) => ({
         outbox: {
@@ -335,11 +366,14 @@ export const useChatStore = create<ChatState>((set, get) => {
     retryPending: (conversationId, clientId) => {
       const pending = get().outbox[conversationId]?.find((item) => item.client_id === clientId)
       if (!pending) return
+      const attachmentIds = (pending.attachments || []).map((item) => item.id)
       const sent = realtime.send({
         type: 'message.send',
         conversation_id: conversationId,
         client_id: pending.client_id,
         content: pending.content,
+        ...(pending.reply_to_message_id ? { reply_to_message_id: pending.reply_to_message_id } : {}),
+        ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
       })
       set((state) => ({
         outbox: {
@@ -424,7 +458,7 @@ export const useChatStore = create<ChatState>((set, get) => {
           set((state) => {
             const updatedMessages = (state.messages[event.conversation_id] || []).map((message) =>
               message.id === event.message_id
-                ? { ...message, content: '', deleted_at: event.deleted_at }
+                ? { ...message, content: '', deleted_at: event.deleted_at, reactions: [], attachments: [] }
                 : message,
             )
             return {
@@ -439,6 +473,18 @@ export const useChatStore = create<ChatState>((set, get) => {
               ),
             }
           })
+          break
+        case 'message.reactions':
+          set((state) => ({
+            messages: {
+              ...state.messages,
+              [event.conversation_id]: applyReactionList(
+                state.messages[event.conversation_id] || [],
+                event.message_id,
+                event.reactions,
+              ),
+            },
+          }))
           break
         case 'message.read': {
           const { receipt } = event
@@ -528,7 +574,9 @@ export const useChatStore = create<ChatState>((set, get) => {
       const deletedAt = new Date().toISOString()
       set((state) => {
         const updatedMessages = (state.messages[conversationId] || []).map((message) =>
-          message.id === messageId ? { ...message, content: '', deleted_at: deletedAt } : message,
+          message.id === messageId
+            ? { ...message, content: '', deleted_at: deletedAt, reactions: [], attachments: [] }
+            : message,
         )
         return {
           messages: {
@@ -538,6 +586,42 @@ export const useChatStore = create<ChatState>((set, get) => {
           conversations: syncLastMessage(state.conversations, conversationId, updatedMessages),
         }
       })
+    },
+
+    toggleReaction: async (conversationId, messageId, emoji) => {
+      const ownId = useAuthStore.getState().user?.id
+      if (!ownId) return
+      const existing = (get().messages[conversationId] || []).find((m) => m.id === messageId)
+      const hasReacted = Boolean(
+        existing?.reactions?.some((r) => r.emoji === emoji && r.user_ids.includes(ownId)),
+      )
+      const result = hasReacted
+        ? await chatApi.removeReaction(conversationId, messageId, emoji)
+        : await chatApi.addReaction(conversationId, messageId, emoji)
+      set((state) => ({
+        messages: {
+          ...state.messages,
+          [conversationId]: applyReactionList(state.messages[conversationId] || [], messageId, result.reactions),
+        },
+      }))
+    },
+
+    forwardMessage: async (conversationId, messageId, targetConversationId) => {
+      const forwarded = await chatApi.forwardMessage(conversationId, messageId, targetConversationId)
+      receiveMessage(forwarded, false)
+      return forwarded
+    },
+
+    setHighlightedMessage: (messageId) => {
+      if (highlightTimer) clearTimeout(highlightTimer)
+      highlightTimer = null
+      set({ highlightedMessageId: messageId })
+      if (messageId) {
+        highlightTimer = setTimeout(() => {
+          highlightTimer = null
+          set({ highlightedMessageId: null })
+        }, 2500)
+      }
     },
 
     markRead: async (conversationId) => {
@@ -572,6 +656,8 @@ export const useChatStore = create<ChatState>((set, get) => {
       typingTimers.forEach(clearTimeout)
       typingTimers.clear()
       readRequests.clear()
+      if (highlightTimer) clearTimeout(highlightTimer)
+      highlightTimer = null
       set({ ...initialState })
     },
   }

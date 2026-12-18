@@ -3,6 +3,7 @@ import { MessageSquarePlus, RefreshCw, WifiOff, X } from 'lucide-react'
 import { useParams } from 'react-router'
 import { ChatView } from '@/components/chat/chat-view'
 import { ConversationSidebar } from '@/components/chat/conversation-sidebar'
+import { MessageSearchDialog } from '@/components/chat/message-search-dialog'
 import { NavigationRail } from '@/components/chat/navigation-rail'
 import { NewConversationDialog } from '@/components/chat/new-conversation-dialog'
 import { Button } from '@/components/ui/button'
@@ -19,6 +20,7 @@ export function ChatDashboard() {
   }, [conversationId])
   const [dialogOpen, setDialogOpen] = useState(false)
   const [dialogTab, setDialogTab] = useState<'direct' | 'group'>('direct')
+  const [messageSearchOpen, setMessageSearchOpen] = useState(false)
   const {
     connectionStatus,
     realtimeError,
@@ -64,6 +66,9 @@ export function ChatDashboard() {
       if (event.key === '/' && !typing && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault()
         openDialog('direct')
+      } else if (event.key.toLowerCase() === 'k' && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault()
+        setMessageSearchOpen(true)
       }
     }
     window.addEventListener('keydown', shortcut)
@@ -72,9 +77,18 @@ export function ChatDashboard() {
 
   return (
     <main className={`chat-app ${conversationId ? 'has-selection' : ''}`}>
-      <NavigationRail onSearch={() => openDialog('direct')} onNewGroup={() => openDialog('group')} />
+      <NavigationRail
+        onSearch={() => openDialog('direct')}
+        onSearchMessages={() => setMessageSearchOpen(true)}
+        onNewGroup={() => openDialog('group')}
+      />
       <div className="chat-sidebar min-w-0">
-        <ConversationSidebar selectedId={conversationId} onSearch={() => openDialog('direct')} onNew={() => openDialog('direct')} />
+        <ConversationSidebar
+          selectedId={conversationId}
+          onSearch={() => openDialog('direct')}
+          onSearchMessages={() => setMessageSearchOpen(true)}
+          onNew={() => openDialog('direct')}
+        />
       </div>
       <div className="chat-main min-w-0">
         {(connectionStatus === 'reconnecting' || connectionStatus === 'offline' || connectionStatus === 'connecting') && (
@@ -100,12 +114,20 @@ export function ChatDashboard() {
               <h2 className="mt-2 text-2xl font-semibold tracking-[-0.04em]">Choose a conversation</h2>
               <p className="mt-3 text-sm leading-relaxed text-muted-foreground">Select a thread from the sidebar, or find someone new to start talking.</p>
               <Button className="mt-6" onClick={() => openDialog('direct')}><MessageSquarePlus /> New conversation</Button>
-              <p className="mt-5 font-mono text-[10px] text-muted-foreground">Press <kbd className="rounded border px-1.5 py-0.5">/</kbd> to search from anywhere</p>
+              <p className="mt-5 font-mono text-[10px] text-muted-foreground">Press <kbd className="rounded border px-1.5 py-0.5">/</kbd> to find people · <kbd className="rounded border px-1.5 py-0.5">Ctrl+K</kbd> to search messages</p>
             </div>
           </section>
         )}
       </div>
       {dialogOpen && <NewConversationDialog open onOpenChange={setDialogOpen} initialTab={dialogTab} />}
+      {messageSearchOpen && (
+        <MessageSearchDialog
+          open
+          onOpenChange={setMessageSearchOpen}
+          currentConversationId={conversationId}
+          defaultScope="all"
+        />
+      )}
     </main>
   )
 }

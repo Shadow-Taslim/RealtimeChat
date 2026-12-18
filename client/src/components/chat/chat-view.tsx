@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ArrowLeft, CircleAlert, LoaderCircle, Search, UserMinus, UserPlus, UsersRound } from 'lucide-react'
-import { Link } from 'react-router'
+import { Link, useNavigate } from 'react-router'
 import { ChatAvatar } from '@/components/chat/chat-avatar'
+import { ForwardMessageDialog } from '@/components/chat/forward-message-dialog'
 import { MessageComposer } from '@/components/chat/message-composer'
 import { MessageList } from '@/components/chat/message-list'
+import { MessageSearchDialog } from '@/components/chat/message-search-dialog'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
@@ -12,9 +14,10 @@ import { ApiError, chatApi } from '@/lib/api'
 import { formatLastSeen } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth-store'
 import { conversationPeer, conversationTitle, useChatStore } from '@/stores/chat-store'
-import type { ConversationMessage, PublicUser } from '@/types/chat'
+import type { ConversationMessage, PublicUser, ReplyPreview } from '@/types/chat'
 
 export function ChatView({ conversationId }: { conversationId: string }) {
+  const navigate = useNavigate()
   const ownId = useAuthStore((state) => state.user?.id || '')
   const {
     conversations,
@@ -34,6 +37,9 @@ export function ChatView({ conversationId }: { conversationId: string }) {
   const [editing, setEditing] = useState<ConversationMessage | null>(null)
   const [editContent, setEditContent] = useState('')
   const [deleting, setDeleting] = useState<ConversationMessage | null>(null)
+  const [forwarding, setForwarding] = useState<ConversationMessage | null>(null)
+  const [replyTo, setReplyTo] = useState<ReplyPreview | null>(null)
+  const [searchOpen, setSearchOpen] = useState(false)
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [mutationError, setMutationError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -125,6 +131,17 @@ export function ChatView({ conversationId }: { conversationId: string }) {
     setEditing(message)
   }
 
+  const handleReply = (message: ConversationMessage) => {
+    setReplyTo({
+      id: message.id,
+      sender_id: message.sender_id,
+      sender_username: message.sender_username,
+      content: message.content,
+      deleted_at: message.deleted_at,
+      attachment_count: message.attachments?.length || 0,
+    })
+  }
+
   const saveEdit = async () => {
     if (!editing || !editContent.trim() || editContent.trim().length > 2000) return
     setSaving(true)
@@ -157,24 +174,58 @@ export function ChatView({ conversationId }: { conversationId: string }) {
     <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-background" aria-label={`Conversation with ${title}`}>
       <header className="flex min-h-[73px] shrink-0 items-center gap-3 border-b px-3 py-3 sm:px-5">
         <Link to="/" className="grid size-11 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none md:hidden" aria-label="Back to conversations"><ArrowLeft /></Link>
-        <ChatAvatar username={title} online={conversation.kind === 'direct' ? peerPresence?.online : undefined} />
+        <ChatAvatar
+          username={title}
+          avatarUrl={conversation.kind === 'direct' ? peer?.avatar_url : null}
+          online={conversation.kind === 'direct' ? peerPresence?.online : undefined}
+        />
         <button type="button" onClick={() => setDetailsOpen(true)} className="min-w-0 flex-1 cursor-pointer rounded-md py-1 text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none">
           <span className="block truncate text-[15px] font-semibold">{title}</span>
           <span className="mt-0.5 block truncate text-xs text-muted-foreground">
             {typingNames.length > 0 ? <span className="text-primary">{typingNames.length === 1 ? `${typingNames[0]} is typing…` : `${typingNames.length} people are typing…`}</span> : subtitle}
           </span>
         </button>
-        <Button variant="ghost" size="icon" onClick={() => setDetailsOpen(true)} aria-label="Conversation details" title="Conversation details"><UsersRound /></Button>
+        <Button variant="ghost" size="icon" onClick={() => setSearchOpen(true)} aria-label="Search in conversation" title="Search in conversation">
+          <Search />
+        </Button>
+        <Button variant="ghost" size="icon" onClick={() => setDetailsOpen(true)} aria-label="Conversation details" title="Conversation details">
+          <UsersRound />
+        </Button>
       </header>
 
-      <MessageList conversationId={conversationId} onEdit={openEdit} onDelete={(message) => { setMutationError(null); setDeleting(message) }} />
+      <MessageList
+        conversationId={conversationId}
+        onEdit={openEdit}
+        onDelete={(message) => { setMutationError(null); setDeleting(message) }}
+        onReply={handleReply}
+        onForward={(message) => setForwarding(message)}
+      />
       {typingNames.length > 0 && (
         <div className="flex h-7 items-center gap-2 px-6 text-xs text-muted-foreground" role="status">
           <span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>
           {typingNames.join(', ')} {typingNames.length === 1 ? 'is' : 'are'} typing
         </div>
       )}
-      <MessageComposer conversationId={conversationId} />
+      <MessageComposer conversationId={conversationId} replyTo={replyTo} onCancelReply={() => setReplyTo(null)} />
+
+      {searchOpen && (
+        <MessageSearchDialog
+          open
+          onOpenChange={setSearchOpen}
+          currentConversationId={conversationId}
+          defaultScope="current"
+        />
+      )}
+
+      <ForwardMessageDialog
+        message={forwarding}
+        onOpenChange={(open) => !open && setForwarding(null)}
+        onForwarded={(targetConversationId) => {
+          if (targetConversationId !== conversationId) {
+            navigate(`/c/${targetConversationId}`)
+          }
+        }}
+      />
 
       <Dialog open={detailsOpen} onOpenChange={(open) => { setDetailsOpen(open); if (!open) { setMemberQuery(''); setMemberResults([]); setMemberError(null) } }}>
         <DialogContent>
@@ -241,7 +292,7 @@ export function ChatView({ conversationId }: { conversationId: string }) {
                                   }}
                                   className="flex min-h-11 w-full items-center gap-3 rounded-md px-2 text-left text-sm transition-colors hover:bg-accent disabled:opacity-50"
                                 >
-                                  <ChatAvatar username={candidate.username} size="sm" />
+                                  <ChatAvatar username={candidate.username} avatarUrl={candidate.avatar_url} size="sm" />
                                   <span className="min-w-0 flex-1 truncate font-medium">{candidate.username}</span>
                                   {memberActionId === candidate.id ? <LoaderCircle className="size-4 animate-spin" /> : <UserPlus className="size-4 text-muted-foreground" />}
                                 </button>
@@ -258,7 +309,7 @@ export function ChatView({ conversationId }: { conversationId: string }) {
                   <ul className="max-h-72 space-y-1 overflow-y-auto">
                     {conversation.members.map((member) => (
                       <li key={member.user.id} className="flex min-h-14 items-center gap-3 rounded-md px-2 py-2">
-                        <ChatAvatar username={member.user.username} size="sm" online={presence[member.user.id]?.online} />
+                        <ChatAvatar username={member.user.username} avatarUrl={member.user.avatar_url} size="sm" online={presence[member.user.id]?.online} />
                         <div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold">{member.user.username}{member.user.id === ownId ? ' (you)' : ''}</p><p className="text-xs text-muted-foreground">{presence[member.user.id]?.online ? 'Online' : 'Offline'}</p></div>
                         {conversation.kind === 'group' && <span className="font-mono text-[9px] tracking-wider text-muted-foreground uppercase">{member.role}</span>}
                         {isGroupOwner && member.role !== 'owner' && (

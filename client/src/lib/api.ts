@@ -2,12 +2,15 @@ import axios, { AxiosError } from 'axios'
 import { clearStoredAuth, loadStoredAuth } from '@/lib/auth-storage'
 import type {
   ApiErrorBody,
+  Attachment,
   AuthResponse,
   Conversation,
   ConversationMessage,
   MessageHistory,
+  MessageSearchResult,
   Paginated,
   PublicUser,
+  ReactionSummary,
   ReadReceipt,
   User,
 } from '@/types/chat'
@@ -16,7 +19,7 @@ export const UNAUTHORIZED_EVENT = 'rustchat:unauthorized'
 
 export const http = axios.create({
   baseURL: import.meta.env.VITE_API_URL || '',
-  timeout: 12_000,
+  timeout: 20_000,
   headers: { 'Content-Type': 'application/json' },
 })
 
@@ -80,15 +83,40 @@ export const authApi = {
   logout: () => request<void>(http.post('/api/auth/logout')),
   updateProfile: (payload: { username?: string; email?: string }) =>
     request<User>(http.patch('/api/users/me', payload)),
+  uploadAvatar: (file: File, onProgress?: (percent: number) => void) => {
+    const formData = new FormData()
+    formData.append('file', file)
+    return request<User>(
+      http.post('/api/users/me/avatar', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        onUploadProgress: (event) => {
+          if (!onProgress || !event.total) return
+          onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)))
+        },
+      }),
+    )
+  },
+  deleteAvatar: () => request<User>(http.delete('/api/users/me/avatar')),
 }
 
 export const chatApi = {
-  conversations: (page = 1, perPage = 100) =>
-    request<Paginated<Conversation>>(http.get('/api/conversations', { params: { page, per_page: perPage } })),
+  conversations: (page = 1, perPage = 100, query?: string) =>
+    request<Paginated<Conversation>>(http.get('/api/conversations', {
+      params: { page, per_page: perPage, ...(query?.trim() ? { q: query.trim() } : {}) },
+    })),
   conversation: (id: string) =>
     request<Conversation>(http.get(`/api/conversations/${id}`)),
   searchUsers: (query: string, page = 1) =>
     request<Paginated<PublicUser>>(http.get('/api/users/search', { params: { q: query, page, per_page: 20 } })),
+  searchMessages: (query: string, options?: { conversationId?: string; page?: number; perPage?: number }) =>
+    request<Paginated<MessageSearchResult>>(http.get('/api/messages/search', {
+      params: {
+        q: query,
+        ...(options?.conversationId ? { conversation_id: options.conversationId } : {}),
+        page: options?.page || 1,
+        per_page: options?.perPage || 20,
+      },
+    })),
   createDirect: (userId: string) =>
     request<Conversation>(http.post('/api/conversations/direct', { user_id: userId })),
   createGroup: (name: string, memberIds: string[]) =>
@@ -101,6 +129,38 @@ export const chatApi = {
     request<ConversationMessage>(http.patch(`/api/conversations/${conversationId}/messages/${messageId}`, { content })),
   deleteMessage: (conversationId: string, messageId: string) =>
     request<void>(http.delete(`/api/conversations/${conversationId}/messages/${messageId}`)),
+  addReaction: (conversationId: string, messageId: string, emoji: string) =>
+    request<{ message_id: string; reactions: ReactionSummary[] }>(
+      http.post(`/api/conversations/${conversationId}/messages/${messageId}/reactions`, { emoji }),
+    ),
+  removeReaction: (conversationId: string, messageId: string, emoji: string) =>
+    request<{ message_id: string; reactions: ReactionSummary[] }>(
+      http.delete(`/api/conversations/${conversationId}/messages/${messageId}/reactions`, { params: { emoji } }),
+    ),
+  forwardMessage: (conversationId: string, messageId: string, targetConversationId: string) =>
+    request<ConversationMessage>(
+      http.post(`/api/conversations/${conversationId}/messages/${messageId}/forward`, {
+        target_conversation_id: targetConversationId,
+      }),
+    ),
+  uploadAttachment: (
+    conversationId: string,
+    file: File,
+    options?: { onProgress?: (percent: number) => void; signal?: AbortSignal },
+  ) => {
+    const formData = new FormData()
+    formData.append('file', file)
+    return request<Attachment>(
+      http.post(`/api/conversations/${conversationId}/attachments`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        signal: options?.signal,
+        onUploadProgress: (event) => {
+          if (!options?.onProgress || !event.total) return
+          options.onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)))
+        },
+      }),
+    )
+  },
   markRead: (conversationId: string, messageId: string) =>
     request<ReadReceipt>(http.post(`/api/conversations/${conversationId}/read`, { message_id: messageId })),
   addMembers: (conversationId: string, memberIds: string[]) =>
