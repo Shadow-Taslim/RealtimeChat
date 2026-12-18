@@ -103,4 +103,8 @@ export const chatApi = {
     request<void>(http.delete(`/api/conversations/${conversationId}/messages/${messageId}`)),
   markRead: (conversationId: string, messageId: string) =>
     request<ReadReceipt>(http.post(`/api/conversations/${conversationId}/read`, { message_id: messageId })),
+  addMembers: (conversationId: string, memberIds: string[]) =>
+    request<Conversation>(http.post(`/api/conversations/${conversationId}/members`, { member_ids: memberIds })),
+  removeMember: (conversationId: string, userId: string) =>
+    request<void>(http.delete(`/api/conversations/${conversationId}/members/${userId}`)),
 }

@@ -1,0 +1,37 @@
+{
+  "name": "rustchat",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "workspaces": [
+    "client"
+  ],
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "npm --prefix client run build && tsc --noEmit",
+    "lint": "npm --prefix client run lint",
+    "start": "NODE_ENV=production tsx server.ts",
+    "test": "npm --prefix client run test"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.2",
+    "express": "^5.1.0",
+    "jsonwebtoken": "^9.0.2",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^3.0.0",
+    "@types/express": "^5.0.1",
+    "@types/jsonwebtoken": "^9.0.9",
+    "@types/node": "^24.10.1",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.19.3",
+    "typescript": "~5.9.3",
+    "vite": "^7.2.4"
+  },
+  "overrides": {
+    "workbox-build": {
+      "glob": "14.0.6"
+    }
+  }
+}

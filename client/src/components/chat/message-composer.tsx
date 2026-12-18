@@ -23,7 +23,7 @@ export function MessageComposer({ conversationId }: { conversationId: string }) 
     lastTypingStart.current = 0
     return () => {
       if (stopTimer.current) clearTimeout(stopTimer.current)
-      sendTyping(conversationId, false)
+      if (lastTypingStart.current > 0) sendTyping(conversationId, false)
     }
   }, [conversationId, sendTyping])
 

@@ -43,6 +43,8 @@ interface ChatState {
   loadHistory: (id: string, older?: boolean) => Promise<void>
   createDirect: (userId: string) => Promise<Conversation>
   createGroup: (name: string, memberIds: string[]) => Promise<Conversation>
+  addMembers: (conversationId: string, memberIds: string[]) => Promise<Conversation>
+  removeMember: (conversationId: string, userId: string) => Promise<void>
   sendMessage: (conversationId: string, content: string) => boolean
   retryPending: (conversationId: string, clientId: string) => void
   dismissPending: (conversationId: string, clientId: string) => void
@@ -148,7 +150,19 @@ export const useChatStore = create<ChatState>((set, get) => {
     }))
   }
 
+  const syncLastMessage = (
+    conversations: Conversation[],
+    conversationId: string,
+    messages: ConversationMessage[],
+  ): Conversation[] =>
+    conversations.map((conversation) => {
+      if (conversation.id !== conversationId) return conversation
+      const latestActive = [...messages].reverse().find((item) => !item.deleted_at) || null
+      return { ...conversation, last_message: latestActive }
+    })
+
   const receiveMessage = (message: ConversationMessage, delivered: boolean) => {
+    const knownConversation = get().conversations.some((item) => item.id === message.conversation_id)
     set((state) => {
       const existing = state.messages[message.conversation_id] || []
       const isDuplicate = existing.some((item) => item.id === message.id)
@@ -167,6 +181,9 @@ export const useChatStore = create<ChatState>((set, get) => {
         delivery: { ...state.delivery, [message.id]: delivered ? 'delivered' : 'sent' },
       }
     })
+    if (!knownConversation && !get().conversationLoading[message.conversation_id]) {
+      void get().loadConversation(message.conversation_id)
+    }
   }
 
   const setTyping = (conversationId: string, userId: string, expiresAt: string | null) => {
@@ -263,6 +280,23 @@ export const useChatStore = create<ChatState>((set, get) => {
       const conversation = await chatApi.createGroup(name, memberIds)
       set((state) => ({ conversations: upsertConversation(state.conversations, conversation) }))
       return conversation
+    },
+
+    addMembers: async (conversationId, memberIds) => {
+      const conversation = await chatApi.addMembers(conversationId, memberIds)
+      set((state) => ({ conversations: upsertConversation(state.conversations, conversation) }))
+      return conversation
+    },
+
+    removeMember: async (conversationId, userId) => {
+      await chatApi.removeMember(conversationId, userId)
+      set((state) => ({
+        conversations: state.conversations.map((conversation) =>
+          conversation.id === conversationId
+            ? { ...conversation, members: conversation.members.filter((member) => member.user.id !== userId) }
+            : conversation,
+        ),
+      }))
     },
 
     sendMessage: (conversationId, rawContent) => {
@@ -368,27 +402,43 @@ export const useChatStore = create<ChatState>((set, get) => {
           receiveMessage(event.message, true)
           break
         case 'message.updated':
-          set((state) => ({
-            messages: {
-              ...state.messages,
-              [event.message.conversation_id]: mergeMessages(
-                state.messages[event.message.conversation_id],
-                event.message,
+          set((state) => {
+            const updatedMessages = mergeMessages(
+              state.messages[event.message.conversation_id],
+              event.message,
+            )
+            return {
+              messages: {
+                ...state.messages,
+                [event.message.conversation_id]: updatedMessages,
+              },
+              conversations: syncLastMessage(
+                state.conversations,
+                event.message.conversation_id,
+                updatedMessages,
               ),
-            },
-          }))
+            }
+          })
           break
         case 'message.deleted':
-          set((state) => ({
-            messages: {
-              ...state.messages,
-              [event.conversation_id]: (state.messages[event.conversation_id] || []).map((message) =>
-                message.id === event.message_id
-                  ? { ...message, content: '', deleted_at: event.deleted_at }
-                  : message,
+          set((state) => {
+            const updatedMessages = (state.messages[event.conversation_id] || []).map((message) =>
+              message.id === event.message_id
+                ? { ...message, content: '', deleted_at: event.deleted_at }
+                : message,
+            )
+            return {
+              messages: {
+                ...state.messages,
+                [event.conversation_id]: updatedMessages,
+              },
+              conversations: syncLastMessage(
+                state.conversations,
+                event.conversation_id,
+                updatedMessages,
               ),
-            },
-          }))
+            }
+          })
           break
         case 'message.read': {
           const { receipt } = event
@@ -461,25 +511,33 @@ export const useChatStore = create<ChatState>((set, get) => {
 
     editMessage: async (conversationId, messageId, content) => {
       const message = await chatApi.editMessage(conversationId, messageId, content)
-      set((state) => ({
-        messages: {
-          ...state.messages,
-          [conversationId]: mergeMessages(state.messages[conversationId], message),
-        },
-      }))
+      set((state) => {
+        const updatedMessages = mergeMessages(state.messages[conversationId], message)
+        return {
+          messages: {
+            ...state.messages,
+            [conversationId]: updatedMessages,
+          },
+          conversations: syncLastMessage(state.conversations, conversationId, updatedMessages),
+        }
+      })
     },
 
     deleteMessage: async (conversationId, messageId) => {
       await chatApi.deleteMessage(conversationId, messageId)
       const deletedAt = new Date().toISOString()
-      set((state) => ({
-        messages: {
-          ...state.messages,
-          [conversationId]: (state.messages[conversationId] || []).map((message) =>
-            message.id === messageId ? { ...message, content: '', deleted_at: deletedAt } : message,
-          ),
-        },
-      }))
+      set((state) => {
+        const updatedMessages = (state.messages[conversationId] || []).map((message) =>
+          message.id === messageId ? { ...message, content: '', deleted_at: deletedAt } : message,
+        )
+        return {
+          messages: {
+            ...state.messages,
+            [conversationId]: updatedMessages,
+          },
+          conversations: syncLastMessage(state.conversations, conversationId, updatedMessages),
+        }
+      })
     },
 
     markRead: async (conversationId) => {

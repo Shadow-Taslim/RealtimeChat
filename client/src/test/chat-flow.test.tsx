@@ -89,4 +89,30 @@ describe('chat dashboard critical flows', () => {
     expect(screen.getByText('Server unavailable')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
   })
+
+  it('searches users and opens a direct conversation', async () => {
+    vi.spyOn(chatApi, 'searchUsers').mockResolvedValue({
+      items: [peer],
+      page: 1,
+      per_page: 20,
+      total: 1,
+      total_pages: 1,
+    })
+    const createDirect = vi.spyOn(chatApi, 'createDirect').mockResolvedValue(conversation)
+    const actor = userEvent.setup()
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route path="/" element={<ChatDashboard />} />
+          <Route path="/c/:conversationId" element={<ChatDashboard />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+    await actor.click(await screen.findByRole('button', { name: 'Search users' }))
+    await actor.type(await screen.findByLabelText('Find people'), 'bob')
+    const peerResult = await screen.findByRole('button', { name: /bob_1/i })
+    await actor.click(peerResult)
+    expect(createDirect).toHaveBeenCalledWith(peer.id)
+    expect(await screen.findByText('Hello Alice')).toBeInTheDocument()
+  })
 })

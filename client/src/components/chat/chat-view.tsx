@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, CircleAlert, LoaderCircle, UsersRound } from 'lucide-react'
+import { ArrowLeft, CircleAlert, LoaderCircle, Search, UserMinus, UserPlus, UsersRound } from 'lucide-react'
 import { Link } from 'react-router'
 import { ChatAvatar } from '@/components/chat/chat-avatar'
 import { MessageComposer } from '@/components/chat/message-composer'
 import { MessageList } from '@/components/chat/message-list'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
+import { ApiError, chatApi } from '@/lib/api'
 import { formatLastSeen } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth-store'
 import { conversationPeer, conversationTitle, useChatStore } from '@/stores/chat-store'
-import type { ConversationMessage } from '@/types/chat'
+import type { ConversationMessage, PublicUser } from '@/types/chat'
 
 export function ChatView({ conversationId }: { conversationId: string }) {
   const ownId = useAuthStore((state) => state.user?.id || '')
@@ -24,6 +26,8 @@ export function ChatView({ conversationId }: { conversationId: string }) {
     markRead,
     editMessage,
     deleteMessage,
+    addMembers,
+    removeMember,
   } = useChatStore()
   const lastMessageId = useChatStore((state) => state.messages[conversationId]?.at(-1)?.id)
   const conversation = conversations.find((item) => item.id === conversationId)
@@ -33,6 +37,11 @@ export function ChatView({ conversationId }: { conversationId: string }) {
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [mutationError, setMutationError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const [memberQuery, setMemberQuery] = useState('')
+  const [memberResults, setMemberResults] = useState<PublicUser[]>([])
+  const [memberSearching, setMemberSearching] = useState(false)
+  const [memberActionId, setMemberActionId] = useState<string | null>(null)
+  const [memberError, setMemberError] = useState<string | null>(null)
 
   useEffect(() => {
     void loadConversation(conversationId)
@@ -50,6 +59,25 @@ export function ChatView({ conversationId }: { conversationId: string }) {
     document.addEventListener('visibilitychange', visible)
     return () => document.removeEventListener('visibilitychange', visible)
   }, [conversationId, markRead])
+
+  useEffect(() => {
+    if (!detailsOpen || !memberQuery.trim()) return
+    let cancelled = false
+    const timer = setTimeout(async () => {
+      try {
+        const response = await chatApi.searchUsers(memberQuery.trim())
+        if (!cancelled) setMemberResults(response.items)
+      } catch (error) {
+        if (!cancelled) setMemberError(error instanceof ApiError ? error.message : 'Search failed. Try again.')
+      } finally {
+        if (!cancelled) setMemberSearching(false)
+      }
+    }, 250)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [detailsOpen, memberQuery])
 
   const typingNames = useMemo(() => {
     if (!conversation) return []
@@ -148,24 +176,121 @@ export function ChatView({ conversationId }: { conversationId: string }) {
       )}
       <MessageComposer conversationId={conversationId} />
 
-      <Dialog open={detailsOpen} onOpenChange={setDetailsOpen}>
+      <Dialog open={detailsOpen} onOpenChange={(open) => { setDetailsOpen(open); if (!open) { setMemberQuery(''); setMemberResults([]); setMemberError(null) } }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{title}</DialogTitle>
             <DialogDescription>{conversation.kind === 'group' ? 'Group conversation' : 'Direct conversation'} · Created {new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(new Date(conversation.created_at))}</DialogDescription>
           </DialogHeader>
-          <div>
-            <p className="section-label mb-3">Members · {conversation.members.length}</p>
-            <ul className="max-h-80 space-y-1 overflow-y-auto">
-              {conversation.members.map((member) => (
-                <li key={member.user.id} className="flex min-h-14 items-center gap-3 rounded-md px-2 py-2">
-                  <ChatAvatar username={member.user.username} size="sm" online={presence[member.user.id]?.online} />
-                  <div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold">{member.user.username}{member.user.id === ownId ? ' (you)' : ''}</p><p className="text-xs text-muted-foreground">{presence[member.user.id]?.online ? 'Online' : 'Offline'}</p></div>
-                  {conversation.kind === 'group' && <span className="font-mono text-[9px] tracking-wider text-muted-foreground uppercase">{member.role}</span>}
-                </li>
-              ))}
-            </ul>
-          </div>
+          {(() => {
+            const isGroupOwner = conversation.kind === 'group' && conversation.members.some((member) => member.user.id === ownId && member.role === 'owner')
+            const memberIds = new Set(conversation.members.map((member) => member.user.id))
+            const candidates = memberResults.filter((candidate) => !memberIds.has(candidate.id))
+            return (
+              <div className="space-y-4">
+                {memberError && <div className="form-alert mb-0" role="alert">{memberError}</div>}
+                {isGroupOwner && (
+                  <div className="space-y-2">
+                    <label htmlFor="add-member-search" className="section-label block">Add members</label>
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+                      <Input
+                        id="add-member-search"
+                        value={memberQuery}
+                        onChange={(event) => {
+                          const next = event.target.value
+                          setMemberQuery(next)
+                          setMemberError(null)
+                          if (next.trim()) {
+                            setMemberSearching(true)
+                          } else {
+                            setMemberResults([])
+                            setMemberSearching(false)
+                          }
+                        }}
+                        maxLength={32}
+                        placeholder="Search username to add"
+                        className="pl-10"
+                      />
+                    </div>
+                    {memberQuery.trim() && (
+                      <div className="max-h-36 overflow-y-auto rounded-md border p-1">
+                        {memberSearching ? (
+                          <p className="flex items-center justify-center gap-2 py-3 text-xs text-muted-foreground"><LoaderCircle className="size-3.5 animate-spin" /> Searching…</p>
+                        ) : candidates.length === 0 ? (
+                          <p className="py-3 text-center text-xs text-muted-foreground">No matching users to add.</p>
+                        ) : (
+                          <ul className="space-y-0.5">
+                            {candidates.map((candidate) => (
+                              <li key={candidate.id}>
+                                <button
+                                  type="button"
+                                  disabled={memberActionId === candidate.id}
+                                  onClick={async () => {
+                                    setMemberActionId(candidate.id)
+                                    setMemberError(null)
+                                    try {
+                                      await addMembers(conversationId, [candidate.id])
+                                      setMemberQuery('')
+                                      setMemberResults([])
+                                    } catch (error) {
+                                      setMemberError(error instanceof ApiError ? error.message : 'Could not add member.')
+                                    } finally {
+                                      setMemberActionId(null)
+                                    }
+                                  }}
+                                  className="flex min-h-11 w-full items-center gap-3 rounded-md px-2 text-left text-sm transition-colors hover:bg-accent disabled:opacity-50"
+                                >
+                                  <ChatAvatar username={candidate.username} size="sm" />
+                                  <span className="min-w-0 flex-1 truncate font-medium">{candidate.username}</span>
+                                  {memberActionId === candidate.id ? <LoaderCircle className="size-4 animate-spin" /> : <UserPlus className="size-4 text-muted-foreground" />}
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div>
+                  <p className="section-label mb-3">Members · {conversation.members.length}</p>
+                  <ul className="max-h-72 space-y-1 overflow-y-auto">
+                    {conversation.members.map((member) => (
+                      <li key={member.user.id} className="flex min-h-14 items-center gap-3 rounded-md px-2 py-2">
+                        <ChatAvatar username={member.user.username} size="sm" online={presence[member.user.id]?.online} />
+                        <div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold">{member.user.username}{member.user.id === ownId ? ' (you)' : ''}</p><p className="text-xs text-muted-foreground">{presence[member.user.id]?.online ? 'Online' : 'Offline'}</p></div>
+                        {conversation.kind === 'group' && <span className="font-mono text-[9px] tracking-wider text-muted-foreground uppercase">{member.role}</span>}
+                        {isGroupOwner && member.role !== 'owner' && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            disabled={memberActionId === member.user.id}
+                            aria-label={`Remove ${member.user.username}`}
+                            title={`Remove ${member.user.username}`}
+                            onClick={async () => {
+                              setMemberActionId(member.user.id)
+                              setMemberError(null)
+                              try {
+                                await removeMember(conversationId, member.user.id)
+                              } catch (error) {
+                                setMemberError(error instanceof ApiError ? error.message : 'Could not remove member.')
+                              } finally {
+                                setMemberActionId(null)
+                              }
+                            }}
+                          >
+                            {memberActionId === member.user.id ? <LoaderCircle className="size-4 animate-spin" /> : <UserMinus className="size-4 text-muted-foreground" />}
+                          </Button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )
+          })()}
         </DialogContent>
       </Dialog>
 

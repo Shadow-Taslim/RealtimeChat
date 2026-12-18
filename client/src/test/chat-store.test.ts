@@ -94,4 +94,60 @@ describe('chat state and realtime events', () => {
     vi.advanceTimersByTime(150)
     expect(useChatStore.getState().typing[conversation.id][peer.id]).toBeUndefined()
   })
+
+  it('syncs last_message on message update/delete and loads unknown conversations', async () => {
+    const initial = message({ id: 'm1', sequence: 1, content: 'Initial' })
+    useChatStore.setState({
+      conversations: [{ ...conversation, last_message: initial }],
+      messages: { [conversation.id]: [initial] },
+    })
+
+    useChatStore.getState().handleServerEvent({
+      type: 'message.updated',
+      message: { ...initial, content: 'Edited', edited_at: new Date().toISOString() },
+    })
+    expect(useChatStore.getState().conversations[0].last_message?.content).toBe('Edited')
+
+    useChatStore.getState().handleServerEvent({
+      type: 'message.deleted',
+      conversation_id: conversation.id,
+      message_id: initial.id,
+      deleted_at: new Date().toISOString(),
+    })
+    expect(useChatStore.getState().conversations[0].last_message).toBeNull()
+
+    const otherConversation = { ...conversation, id: 'conv-2' }
+    const loadSpy = vi.spyOn(chatApi, 'conversation').mockResolvedValue(otherConversation)
+    useChatStore.getState().handleServerEvent({
+      type: 'message.new',
+      message: message({ id: 'm-new', conversation_id: 'conv-2', sequence: 1 }),
+    })
+    expect(loadSpy).toHaveBeenCalledWith('conv-2')
+  })
+
+  it('adds and removes group members in store state', async () => {
+    const group = {
+      ...conversation,
+      id: 'group-1',
+      kind: 'group' as const,
+      name: 'Core',
+      members: [{ user: { id: user.id, username: user.username, created_at: user.created_at }, role: 'owner', joined_at: user.created_at }],
+    }
+    const updated = {
+      ...group,
+      members: [
+        ...group.members,
+        { user: peer, role: 'member', joined_at: peer.created_at },
+      ],
+    }
+    useChatStore.setState({ conversations: [group] })
+    vi.spyOn(chatApi, 'addMembers').mockResolvedValue(updated)
+    vi.spyOn(chatApi, 'removeMember').mockResolvedValue(undefined)
+
+    await useChatStore.getState().addMembers('group-1', [peer.id])
+    expect(useChatStore.getState().conversations[0].members).toHaveLength(2)
+
+    await useChatStore.getState().removeMember('group-1', peer.id)
+    expect(useChatStore.getState().conversations[0].members).toHaveLength(1)
+  })
 })
